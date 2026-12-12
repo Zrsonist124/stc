@@ -235,46 +235,94 @@ def main():
                         "--ks-key-alias", KS_ALIAS, "--out", out, aligned], check=True)
         log(f"signed -> {out} ({os.path.getsize(out)} bytes)")
 
-        # create release
-        st, created = api(f"/repos/{REPO}/releases", method="POST",
-                          data=json.dumps({
-                              "tag_name": tag,
-                              "name": f"ST-Ctrl {tag} (token fix)",
-                              "body": f"Auto-built from upstream {UPSTREAM} {tag}\n\n"
-                                      f"- appended token-counter fix\n- update channel: {REPO}",
-                              "draft": False,
-                              "prerelease": False,
-                          }).encode())
-        if st not in (200, 201):
-            raise SystemExit(f"create release failed: {st} {created}")
-        rid = created["id"]
-
-        # upload asset
-        name = os.path.basename(out)
-        log(f"uploading {name} ...")
-        conn = http.client.HTTPSConnection("uploads.github.com", timeout=900)
-        conn.putrequest("POST", f"/repos/{REPO}/releases/{rid}/assets?name={urllib.parse.quote(name)}")
-        conn.putheader("Authorization", f"token {TOKEN}")
-        conn.putheader("User-Agent", "stctrl-sync")
-        conn.putheader("Content-Type", "application/octet-stream")
-        conn.putheader("Content-Length", str(os.path.getsize(out)))
-        conn.endheaders()
-        with open(out, "rb") as f:
-            while True:
-                chunk = f.read(1 << 20)
-                if not chunk:
-                    break
-                conn.send(chunk)
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8", "replace")
-        conn.close()
-        if resp.status not in (200, 201):
-            raise SystemExit(f"upload failed: {resp.status} {body[:300]}")
-        log("published:", json.loads(body)["browser_download_url"])
+        # create release + upload
+        url = publish_release(tag, f"ST-Ctrl {tag} (token fix)",
+                              f"Auto-built from upstream {UPSTREAM} {tag}\n\n"
+                              f"- core patch skipped when upstream already fixed it\n"
+                              f"- update channel: {REPO}",
+                              out)
+        log("published:", url)
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def publish_release(tag, title, body, path):
+    """Create a release and upload one asset."""
+    name = os.path.basename(path)
+    st, created = api(f"/repos/{REPO}/releases", method="POST", data=json.dumps({
+        "tag_name": tag,
+        "name": title,
+        "body": body,
+        "draft": False,
+        "prerelease": False,
+    }).encode())
+    if st not in (200, 201):
+        raise SystemExit(f"create release failed: {st} {created}")
+    rid = created["id"]
+
+    log(f"uploading {name} ({os.path.getsize(path)} bytes) ...")
+    conn = http.client.HTTPSConnection("uploads.github.com", timeout=900)
+    conn.putrequest("POST", f"/repos/{REPO}/releases/{rid}/assets?name={urllib.parse.quote(name)}")
+    conn.putheader("Authorization", f"token {TOKEN}")
+    conn.putheader("User-Agent", "stctrl-sync")
+    conn.putheader("Content-Type", "application/octet-stream")
+    conn.putheader("Content-Length", str(os.path.getsize(path)))
+    conn.endheaders()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            conn.send(chunk)
+    resp = conn.getresponse()
+    body2 = resp.read().decode("utf-8", "replace")
+    conn.close()
+    if resp.status not in (200, 201):
+        raise SystemExit(f"upload failed: {resp.status} {body2[:300]}")
+    return json.loads(body2)["browser_download_url"]
+
+
+def mirror_core():
+    """Mirror the newest upstream st-* core release so the app can update its core."""
+    st, rels = api(f"/repos/{UPSTREAM}/releases?per_page=30")
+    if st != 200:
+        raise SystemExit(f"upstream lookup failed: {st}")
+    cores = [r for r in rels if r["tag_name"].startswith("st-")]
+    if not cores:
+        log("no upstream core release")
+        return 0
+    cores.sort(key=lambda r: r["published_at"], reverse=True)
+    newest = cores[0]
+    tag = newest["tag_name"]
+
+    st2, _ = api(f"/repos/{REPO}/releases/tags/{tag}")
+    if st2 == 200:
+        log(f"core {tag} already mirrored")
+        return 0
+
+    asset = next((a for a in newest.get("assets", []) if a["name"] == "tavern-core.zip"), None)
+    if not asset:
+        raise SystemExit(f"{tag} has no tavern-core.zip")
+
+    log(f"mirroring core {tag} ({asset['size']} bytes)")
+    tmp = tempfile.mkdtemp()
+    try:
+        dest = os.path.join(tmp, "tavern-core.zip")
+        req = urllib.request.Request(asset["browser_download_url"],
+                                     headers={"User-Agent": "stctrl-sync", "Accept": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=900) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        log(f"  downloaded {os.path.getsize(dest)} bytes")
+        url = publish_release(tag, f"ST-Ctrl core {tag}",
+                              f"Mirror of {UPSTREAM} {tag} for the in-app core update.", dest)
+        log("mirrored:", url)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
 if __name__ == "__main__":
+    if "--mirror-core" in sys.argv:
+        sys.exit(mirror_core())
     sys.exit(main())
