@@ -18,6 +18,14 @@ when the expected strings are missing: a silent no-op after an upstream
 layout change would publish an APK that still updates from the author's
 repository.
 
+One build file is edited, and for a build reason rather than a branding one:
+``tavern-app/app/build.gradle.kts`` ships a prebuilt ``libc++_shared.so`` in
+``src/main/jniLibs`` while the CMake build also emits one (AGP's default STL
+for CMake is the shared variant), so ``mergeReleaseNativeLibs`` fails with
+"2 files found with path 'lib/arm64-v8a/libc++_shared.so'".  A ``pickFirsts``
+entry in the ``packaging.jniLibs`` block settles it.  That block must exist
+exactly as written below; a missing anchor is an error, not a silent skip.
+
 The files are rewritten as bytes, which leaves their encoding and line
 endings untouched.  This is intentionally not idempotent: a second run on
 already patched sources reports zero replacements and exits non-zero, so
@@ -55,6 +63,49 @@ TARGETS = (
         "ui",
     ),
 )
+
+
+GRADLE_REL = "tavern-app/app/build.gradle.kts"
+
+# Four lines straight out of the upstream file (LF endings).
+PACKAGING_ANCHOR = (
+    "    packaging {\n"
+    "        jniLibs {\n"
+    "            useLegacyPackaging = true\n"
+    "        }\n"
+    "    }\n"
+)
+
+PACKAGING_REPLACEMENT = (
+    "    packaging {\n"
+    "        jniLibs {\n"
+    "            useLegacyPackaging = true\n"
+    '            pickFirsts.add("**/libc++_shared.so")\n'
+    "        }\n"
+    "    }\n"
+)
+
+
+def patch_gradle_packaging(app_root: Path, errors: list[str]) -> None:
+    """Let the CMake copy and the jniLibs copy of libc++_shared.so coexist."""
+    path = app_root / "app/build.gradle.kts"
+    if not path.is_file():
+        errors.append(f"build.gradle.kts: missing file {path}")
+        return
+
+    text = path.read_bytes().decode("utf-8")
+    if "**/libc++_shared.so" in text:
+        print("build.gradle.kts: pickFirst for libc++_shared.so already present")
+        return
+    if PACKAGING_ANCHOR not in text:
+        errors.append(
+            "build.gradle.kts: packaging.jniLibs block does not match the "
+            "expected four-line anchor; refusing to guess"
+        )
+        return
+
+    path.write_bytes(text.replace(PACKAGING_ANCHOR, PACKAGING_REPLACEMENT).encode("utf-8"))
+    print("build.gradle.kts: packaging.jniLibs pickFirsts += **/libc++_shared.so")
 
 
 def main(argv: list[str]) -> int:
@@ -128,6 +179,13 @@ def main(argv: list[str]) -> int:
         if len(errors) == before:
             print(f"{label}: OK -> {NEW_OWNER.decode()}")
 
+    if errors:
+        print("", file=sys.stderr)
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+
+    patch_gradle_packaging(app_root, errors)
     if errors:
         print("", file=sys.stderr)
         for error in errors:
