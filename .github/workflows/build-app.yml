@@ -201,10 +201,13 @@ jobs:
           import sys, zipfile
           path, tag = sys.argv[1], sys.argv[2]
           names = set(zipfile.ZipFile(path).namelist())
-          for required in ("server.js", "server-wrapper.cjs",
-                           "chat-memory/router.cjs", "memory-engine/router.cjs"):
+          # memory-engine/ 是 APK 自带运行时，App 解压核心后才合并进来，
+          # 不在核心 zip 里；chat-memory/ 是目录，没有 router.cjs。
+          for required in ("server.js", "server-wrapper.cjs"):
               if required not in names:
                   sys.exit(f"bundled core is missing {required}")
+          if not any(n.startswith("chat-memory/") for n in names):
+              sys.exit("bundled core is missing chat-memory/")
           with open("upstream-src/tavern-app/app/src/main/assets/core/version.txt", "w") as out:
               out.write(tag[len("st-"):] + "\n")
           # 核心包已自带运行时补丁；APK 的补丁清单必须清空，否则会拿「未打补丁」
@@ -353,11 +356,11 @@ jobs:
           apk = zipfile.ZipFile(sys.argv[1])
           inner = zipfile.ZipFile(io.BytesIO(apk.read("assets/core/tavern-core.zip")))
           names = set(inner.namelist())
-          missing = [n for n in ("server.js", "server-wrapper.cjs",
-                                 "chat-memory/router.cjs", "memory-engine/router.cjs")
-                     if n not in names]
+          missing = [n for n in ("server.js", "server-wrapper.cjs") if n not in names]
           if missing:
               sys.exit(f"bundled core is missing {missing}")
+          if not any(n.startswith("chat-memory/") for n in names):
+              sys.exit("bundled core is missing chat-memory/")
           print(f"bundled core ok: {len(names)} entries")
           PY
           echo "artifact=${OUT}" >> "$GITHUB_OUTPUT"
