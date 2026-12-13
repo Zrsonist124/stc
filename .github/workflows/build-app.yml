@@ -203,4 +203,198 @@ jobs:
             echo "core_tag=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          gh release download "$CORE_TAG"
+          gh release download "$CORE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern tavern-core.zip -O "$CORE_DIR/tavern-core.zip" --clobber
+          python3 - "$CORE_DIR/tavern-core.zip" "$CORE_TAG" <<'PY'
+          import sys, zipfile
+          path, tag = sys.argv[1], sys.argv[2]
+          names = set(zipfile.ZipFile(path).namelist())
+          # memory-engine/ 是 APK 自带运行时，App 解压核心后才合并进来，
+          # 不在核心 zip 里；chat-memory/ 是目录，没有 router.cjs。
+          for required in ("server.js", "server-wrapper.cjs"):
+              if required not in names:
+                  sys.exit(f"bundled core is missing {required}")
+          if not any(n.startswith("chat-memory/") for n in names):
+              sys.exit("bundled core is missing chat-memory/")
+          with open("upstream-src/tavern-app/app/src/main/assets/core/version.txt", "w") as out:
+              out.write(tag[len("st-"):] + "\n")
+          # 核心包已自带运行时补丁；APK 的补丁清单必须清空，否则会拿「未打补丁」
+          # 的锚点去匹配已打补丁的文件并抛「锚点不匹配」。
+          with open("upstream-src/tavern-app/app/src/main/assets/core/core-patches.json", "w") as out:
+              out.write('{"version":1,"patches":[]}')
+          print(f"bundled core {tag}: {len(names)} entries")
+          PY
+          echo "core_tag=${CORE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # The upstream repo's ndkVersion/CMake versions are pinned in
+      # tavern-app/app/build.gradle.kts; keep these two strings in sync with it.
+      # AGP 8.5.2's SDK auto-install is not reliable in CI, hence the explicit
+      # sdkmanager call.
+      - name: Install Android NDK and CMake
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK not found (ANDROID_HOME/ANDROID_SDK_ROOT is unset)"
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          # `yes` is killed by SIGPIPE when sdkmanager stops reading; without
+          # pipefail the pipeline reports sdkmanager's status, which is the one
+          # that matters.  This is not error masking: a failed sdkmanager fails
+          # the step.
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --install "ndk;29.0.14206865" "cmake;3.22.1"
+          "$SDKMANAGER" --list_installed | grep -E 'ndk;29\.0\.14206865|cmake;3\.22\.1'
+
+      # Secrets are passed with -P, never written into gradle.properties.
+      # The properties file only carries build options that upstream keeps in a
+      # gitignored local file: AGP 8.x defaults android.useAndroidX to false, so
+      # the build refuses to configure without it.
+      - name: Prepare keystore and Gradle options
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          STCTRL_KEYSTORE_PASSWORD: ${{ secrets.STCTRL_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::KEYSTORE_B64 secret is not set"
+            exit 1
+          fi
+          if [ -z "$STCTRL_KEYSTORE_PASSWORD" ]; then
+            echo "::error::STCTRL_KEYSTORE_PASSWORD secret is not set"
+            exit 1
+          fi
+          mkdir -p upstream-src/tavern-app/keystore
+          printf '%s' "$KEYSTORE_B64" | base64 -d > upstream-src/tavern-app/keystore/release.jks
+          test -s upstream-src/tavern-app/keystore/release.jks
+          keytool -list -keystore upstream-src/tavern-app/keystore/release.jks \
+            -storepass:env STCTRL_KEYSTORE_PASSWORD -alias stctrl > /dev/null
+          echo "keystore decoded and alias stctrl checked"
+
+          cat > upstream-src/tavern-app/gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          kotlin.daemon.jvmargs=-Xmx3g
+          EOF
+
+      - name: Cache Gradle
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ steps.meta.outputs.tag }}-${{ hashFiles('upstream-src/tavern-app/**/*.gradle*', 'upstream-src/tavern-app/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ steps.meta.outputs.tag }}-
+            gradle-${{ runner.os }}-
+
+      - name: Build release APK
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: upstream-src/tavern-app
+        env:
+          STCTRL_KEYSTORE_PASSWORD: ${{ secrets.STCTRL_KEYSTORE_PASSWORD }}
+          STCTRL_KEY_PASSWORD: ${{ secrets.STCTRL_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$STCTRL_KEYSTORE_PASSWORD" ] || [ -z "$STCTRL_KEY_PASSWORD" ]; then
+            echo "::error::STCTRL_KEYSTORE_PASSWORD / STCTRL_KEY_PASSWORD secret is not set"
+            exit 1
+          fi
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain --stacktrace :app:assembleRelease \
+            -PSTCTRL_KEYSTORE_PASSWORD="$STCTRL_KEYSTORE_PASSWORD" \
+            -PSTCTRL_KEY_PASSWORD="$STCTRL_KEY_PASSWORD" \
+            -PSTCTRL_KEY_ALIAS=stctrl
+
+      # build.gradle.kts enables per-ABI splits, so the arm64 output is
+      # app-arm64-v8a-release.apk, not app-release.apk.  Both names are accepted
+      # so an upstream switch back to a universal APK still works.
+      - name: Verify and rename APK
+        id: apk
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          DIST="upstream-src/tavern-app/app/build/outputs/apk/release"
+          ls -la "$DIST"
+          SRC=""
+          for candidate in "$DIST/app-arm64-v8a-release.apk" "$DIST/app-release.apk"; do
+            if [ -f "$candidate" ]; then
+              SRC="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SRC" ]; then
+            echo "::error::No arm64 release APK found in $DIST"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$SRC")
+          echo "APK: $SRC (${SIZE} bytes)"
+          if [ "$SIZE" -lt 100000000 ]; then
+            echo "::error::APK is only ${SIZE} bytes (<100 MB); the LFS payload is probably missing"
+            exit 1
+          fi
+          OUT="ST-Ctrl-${TAG}-arm64.apk"
+          cp "$SRC" "$OUT"
+          # Catch a missing native library or bundled core before publishing.
+          unzip -l "$OUT" | grep -q "lib/arm64-v8a/libnode.so" \
+            || { echo "::error::lib/arm64-v8a/libnode.so is missing from the APK"; exit 1; }
+          unzip -l "$OUT" | grep -q "assets/core/tavern-core.zip" \
+            || { echo "::error::assets/core/tavern-core.zip is missing from the APK"; exit 1; }
+          # 内置核心必须同时能被运行时（chat-memory）和更新校验（memory-engine）使用。
+          python3 - "$OUT" <<'PY'
+          import io, sys, zipfile
+          apk = zipfile.ZipFile(sys.argv[1])
+          inner = zipfile.ZipFile(io.BytesIO(apk.read("assets/core/tavern-core.zip")))
+          names = set(inner.namelist())
+          missing = [n for n in ("server.js", "server-wrapper.cjs") if n not in names]
+          if missing:
+              sys.exit(f"bundled core is missing {missing}")
+          if not any(n.startswith("chat-memory/") for n in names):
+              sys.exit("bundled core is missing chat-memory/")
+          print(f"bundled core ok: {len(names)} entries")
+          PY
+          echo "artifact=${OUT}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.apk.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          基于上游 ${UPSTREAM_REPO} 的 ${TAG} 源码重编，版本号与上游一致。
+
+          - 自签名构建：手机上如果装的是作者原版 APK，签名不同，需先卸载（请先备份数据）；之后可直接覆盖安装本仓库发布的版本。
+          - App 与核心的更新检查都已指向 Zrsonist124/stc；核心包在 Releases 的 st-* 标签下。
+          - 构建时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          )
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Release survived a previous failed upload; attach the APK to it.
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --target "$GITHUB_SHA" \
+              --title "ST-Ctrl ${TAG}（自构建）" \
+              --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json tagName,url --jq '.tagName + " " + .url'
