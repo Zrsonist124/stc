@@ -1,0 +1,61 @@
+name: build-core
+
+# 构建 SillyTavern 官方源码 + ST-Ctrl 移动端运行时的核心 zip。
+# 不发布 build-app 的 APK；两者的 tag/资产约定见 README。
+on:
+  schedule:
+    # 每天 04:00 UTC（北京时间 12:00），早于 build-app 的 05:00 UTC。
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SillyTavern version to build (e.g. 1.19.1). Leave empty for the latest stable release."
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Build the zip only; do not create a release."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  # 全仓库串行化：release tag 是全局的，不能只看分支/ref。
+  group: build-core
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build core
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          args=(--out-dir dist)
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            args+=(--version "$INPUT_VERSION")
+          fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python scripts/build_core.py "${args[@]}"

@@ -1,1 +1,93 @@
-# stc
+# stc —— SillyTavern 移动端内核与 App 的自构建流水线
+
+这个仓库只做两件事，互不依赖：
+
+| 流水线 | 产物 | tag | 资产 | 谁在用 |
+| --- | --- | --- | --- | --- |
+| `build-core` | SillyTavern 官方源码 + 移动端运行时的**核心 zip** | `st-<版本>`，如 `st-1.19.1` | `tavern-core.zip` | App 的「检查核心更新」 |
+| `build-app` | 由上游 [wancDDY/ST-Ctrl](https://github.com/wancDDY/ST-Ctrl) 源码重编、签名、换过更新源的 **APK** | 与上游相同，如 `v2.1.0` | `ST-Ctrl-<tag>-arm64.apk` | App 的「检查 App 更新」 |
+
+两者都发布在本仓库的 Releases 里。App 按 tag 区分：`st-` 开头是核心，其余是 App。
+
+**构建顺序**：先有 `st-*` 核心，再编 App。`build-app` 会把本仓库最新的 `st-*` 核心塞进
+APK 的 `assets/core/tavern-core.zip`，这样全新安装就是最新核心，也补上了 App 更新核心时
+要合并的 `memory-engine/**` 目录。没有 `st-*` 核心时会退回上游自带核心并给出 warning。
+
+## 目录
+
+```
+core-runtime/                 # 覆盖到官方 ST 源码上的移动端运行时
+  core-patches.json           #   18 条源码补丁（锚点 old → new）
+  server-wrapper.cjs, chat-memory/**, public/vue-runtime.js, ...
+scripts/
+  build_core.py               # 核心构建 + 发布
+  patch_app_source.py         # 把 App 源码里的更新源改成 Zrsonist124/stc
+.github/workflows/
+  build-core.yml
+  build-app.yml
+```
+
+## 一次性配置
+
+1. **Actions 权限**：仓库 Settings → Actions → General → Workflow permissions 选 **Read and write permissions**（两个 workflow 里也声明了 `permissions: contents: write`，但组织策略可能覆盖）。
+2. **签名密钥**（只需要 App 构建用）：三个 secret
+
+   | Secret | 内容 |
+   | --- | --- |
+   | `KEYSTORE_B64` | `keystore` 文件的 base64（`[Convert]::ToBase64String([IO.File]::ReadAllBytes("release.jks"))` 或 `base64 -w0 release.jks`） |
+   | `STCTRL_KEYSTORE_PASSWORD` | keystore 密码 |
+   | `STCTRL_KEY_PASSWORD` | key 密码 |
+
+   keystore 的 keyAlias 必须是 `stctrl`（workflow 里用 `-PSTCTRL_KEY_ALIAS=stctrl` 传入）。
+   一旦换了 keystore，手机上已装的旧包签名不同，**必须卸载重装**并先备份。
+
+## 触发与升级方式
+
+- **手动**：Actions → 选 workflow → Run workflow。`build-core` 可以填 `version`（如 `1.19.1`）指定版本，留空则取 SillyTavern 最新正式版。
+- **自动**：
+  - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
+  - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。
+- **App 内**：「检查核心更新」只看 `st-*`，「检查 App 更新」只看非 `st-*`。所以核心与 App 是**分开升级**的。
+
+核心更新日志直接取 release body；`build-core` 会把上游 SillyTavern 的 release 说明一起写进去。
+
+### 核心包为什么同时有 chat-memory/ 和 memory-engine/
+
+- 运行时（`server-wrapper.cjs` / `stctrl-runtime.cjs` / `memory-service.cjs`）实际 `require`
+  的是 `chat-memory/`；
+- App 的 `CoreUpdater`（v2.1.0 起）在合并内置运行时和校验更新包时找的是 `memory-engine/`。
+
+所以 `build_core.py` 打包时把 `chat-memory/**` 原样保留，再复制一份同内容的
+`memory-engine/**`（约几十个 .cjs，体积可忽略）。`validate_core_zip` 会强制两边
+`router.cjs` 都在，缺一个就失败。
+
+## 本地验证
+
+```powershell
+# 核心：只构建不发布
+python scripts/build_core.py --version 1.19.1 --dry-run --out-dir dist
+
+# App 源码补丁：在 clone 下来的上游源码根目录执行
+python scripts/patch_app_source.py path\to\upstream-src
+```
+
+核心构建需要联网（SillyTavern 源码、作者仓库的 `tavern-core.zip` 用来复用 Android 可用的 `node_modules`）。
+App 构建需要 Git LFS（`jniLibs/**/libnode.so` 是 LFS 文件，111MB）、Android SDK 的 NDK `29.0.14206865` 与 CMake `3.22.1`。
+
+## 第一次上线（手机上要做什么）
+
+1. 在原 App 里「数据 → 备份」导出一份聊天数据（换签名必须卸载重装）。
+2. 在本仓库 Actions 里手动跑一次 `build-core`（`version=1.19.1`），等 `st-1.19.1` release 出现。
+3. 再手动跑一次 `build-app`（`tag=v2.1.0`），等 `ST-Ctrl-v2.1.0-arm64.apk` 出现。
+4. 卸载旧 App → 安装新 APK → 用备份恢复数据。
+5. 之后：核心更新（`st-*`）与 App 更新（非 `st-*`）都能在 App 内直接完成，不用再卸载。
+
+## 已知限制（重要）
+
+- **`node_modules` 复用作者的核心包**，不跟 SillyTavern 新版本一起升级。ST 大版本如果新增/升级了依赖，需要在 `scripts/build_core.py` 里改成 `npm install --os=android --cpu=arm64 --ignore-scripts` 并人工验证。补丁锚点失效时脚本会报错退出，不会发布坏包。
+- **App 的补丁清单会被清空**：核心包已带 18 条补丁，`build-app` 会把 APK 里的 `core-patches.json` 写成空清单，避免 App 再拿「未打补丁」的锚点去匹配。
+- **首次顺序**：先跑 `build-core`（或先手动发一个 `st-*` release），再跑 `build-app`；否则 APK 带的是上游旧核心。
+- App 重编用的是上游源码 + 我们只改更新源；上游如果改了 Gradle/NDK 版本，workflow 里的 NDK 版本号要跟着改。
+- 首次构建会下载 NDK/CMake、Gradle 依赖和 LFS 文件，约 2–3GB，耗时 10–25 分钟；之后有缓存会快很多。
+- 本仓库的运行时文件来自 ST-Ctrl（AGPL-3.0），保留上游 `NOTICE` 与 `LICENSE-AGPL`；核心里包含的 SillyTavern 源码同样遵循其 AGPL 许可。
+

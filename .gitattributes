@@ -1,0 +1,12 @@
+# 核心运行时的 .cjs 必须保持 LF：core-patches.json 的锚点是按 LF 写的，
+# 换行被 CRLF 化会让补丁在 CI 里锚点不匹配。
+* text=auto eol=lf
+*.cjs text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.zip binary
+*.jks binary

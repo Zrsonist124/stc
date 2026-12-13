@@ -1,0 +1,389 @@
+name: build-app
+
+# Rebuild the Android APK from the upstream ST-Ctrl sources whenever the author
+# publishes a new app release, then publish it here under the same tag with the
+# update endpoints pointed at this repository.  Core (st-*) and app (v*) builds
+# are separate: this workflow only looks at releases that ship an arm64 APK.
+on:
+  schedule:
+    # Daily at 05:00 UTC, one hour after the core build, so the two do not
+    # compete for runners or LFS bandwidth.
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream app tag to rebuild (e.g. v2.1.0). Leave empty for the latest release."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-app-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build-app
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: wancDDY/ST-Ctrl
+
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Resolve latest upstream app release
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          UPSTREAM = "wancDDY/ST-Ctrl"
+          API = f"https://api.github.com/repos/{UPSTREAM}/releases?per_page=30"
+          ATOM = f"https://github.com/{UPSTREAM}/releases.atom"
+          ASSETS = "https://github.com/{}/releases/expanded_assets/{}"
+
+          def fetch(url, accept):
+              headers = {"User-Agent": "stc-build-app/1.0", "Accept": accept}
+              token = os.environ.get("GH_TOKEN")
+              # Only send the token to the API host; the HTML/atom fallbacks are
+              # anonymous on purpose.
+              if token and urllib.parse.urlsplit(url).hostname == "api.github.com":
+                  headers["Authorization"] = "Bearer " + token
+              request = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return response.read().decode("utf-8", "replace")
+
+          def valid_tag(tag):
+              return bool(re.fullmatch(r"[A-Za-z0-9._-]+", tag))
+
+          def pick_from_api():
+              releases = json.loads(fetch(API, "application/vnd.github+json"))
+              for release in releases:
+                  if release.get("prerelease") or release.get("draft"):
+                      continue
+                  tag = (release.get("tag_name") or "").strip()
+                  if not tag or tag.lower().startswith("st-"):
+                      continue
+                  for asset in release.get("assets") or []:
+                      name = asset.get("name") or ""
+                      if name.lower().endswith("-arm64.apk"):
+                          return tag, name
+              return None
+
+          def pick_from_atom():
+              # Fallback for API rate limits: the atom feed has the tags, the
+              # expanded_assets page has the asset names.
+              body = fetch(ATOM, "application/atom+xml")
+              for title in re.findall(r"<title>(.*?)</title>", body):
+                  tag = title.strip()
+                  if not re.match(r"^[vV]?\d", tag):
+                      continue
+                  html = fetch(ASSETS.format(UPSTREAM, tag), "text/html")
+                  for name in re.findall(r"/download/[^/\"']+/([^/\"']+\.apk)", html):
+                      if name.lower().endswith("-arm64.apk"):
+                          return tag, name
+              return None
+
+          tag = os.environ.get("INPUT_TAG", "").strip()
+          if tag:
+              if not valid_tag(tag):
+                  sys.exit(f"Invalid tag input: {tag!r}")
+              asset = f"ST-Ctrl-{tag}-arm64.apk"
+          else:
+              picked = None
+              try:
+                  picked = pick_from_api()
+              except Exception as exc:
+                  print(f"::warning::GitHub API lookup failed ({exc}); falling back to releases.atom")
+              if not picked:
+                  try:
+                      picked = pick_from_atom()
+                  except Exception as exc:
+                      sys.exit(f"Atom fallback failed too: {exc}")
+              if not picked:
+                  sys.exit("No upstream app release with a -arm64.apk asset was found")
+              tag, asset = picked
+
+          if not valid_tag(tag):
+              sys.exit(f"Upstream returned an invalid tag: {tag!r}")
+
+          print(f"resolved upstream tag={tag} asset={asset}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\nasset={asset}\n")
+          PY
+
+      # A release that already has the APK means this version is done.  Checking
+      # the asset as well as the release lets a half-finished upload be retried
+      # instead of being skipped forever.
+      - name: Skip if this version is already published
+        id: gate
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSET="ST-Ctrl-${TAG}-arm64.apk"
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+               --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$ASSET"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already contains ${ASSET}; nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} is missing ${ASSET}; a build is needed."
+          fi
+
+      - name: Clone upstream source at the release tag
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          git clone --depth 1 --branch "$TAG" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream-src
+          cd upstream-src
+          git lfs install --local
+          git lfs pull
+
+      # libnode.so and tavern-core.zip are LFS pointers in the clone.  A build
+      # from pointers produces a small APK that installs but cannot start, so
+      # check materialisation before spending 20 minutes on Gradle.
+      - name: Verify LFS payload is materialised
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: upstream-src
+        run: |
+          set -euo pipefail
+          git lfs ls-files --size
+          if git lfs ls-files | grep -qE '^[0-9a-f]+ - '; then
+            echo "::error::Some Git LFS files are still pointers (git lfs pull failed or quota exceeded)"
+            exit 1
+          fi
+
+      - name: Patch update endpoints to Zrsonist124/stc
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/patch_app_source.py upstream-src
+          git -C upstream-src --no-pager diff --stat
+
+      # 让 APK 自带的核心 = 本仓库最新 st-* 核心。除了「全新安装就是新版」之外，
+      # 还有一个硬性原因：App 更新核心时会从 APK 里把 memory-engine/** 合并进
+      # 下载的包，作者原包里没有这个目录，校验必然失败。
+      - name: Bundle latest st-* core into the APK
+        id: core
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CORE_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,isDraft \
+            --jq '[.[] | select(.isDraft == false) | .tagName | select(startswith("st-"))] | sort | last')
+          CORE_DIR="upstream-src/tavern-app/app/src/main/assets/core"
+          if [ -z "$CORE_TAG" ]; then
+            echo "::warning::还没有 st-* 核心 release，APK 沿用上游自带核心"
+            echo "core_tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release download "$CORE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern tavern-core.zip -O "$CORE_DIR/tavern-core.zip" --clobber
+          python3 - "$CORE_DIR/tavern-core.zip" "$CORE_TAG" <<'PY'
+          import sys, zipfile
+          path, tag = sys.argv[1], sys.argv[2]
+          names = set(zipfile.ZipFile(path).namelist())
+          for required in ("server.js", "server-wrapper.cjs",
+                           "chat-memory/router.cjs", "memory-engine/router.cjs"):
+              if required not in names:
+                  sys.exit(f"bundled core is missing {required}")
+          with open("upstream-src/tavern-app/app/src/main/assets/core/version.txt", "w") as out:
+              out.write(tag[len("st-"):] + "\n")
+          # 核心包已自带运行时补丁；APK 的补丁清单必须清空，否则会拿「未打补丁」
+          # 的锚点去匹配已打补丁的文件并抛「锚点不匹配」。
+          with open("upstream-src/tavern-app/app/src/main/assets/core/core-patches.json", "w") as out:
+              out.write('{"version":1,"patches":[]}')
+          print(f"bundled core {tag}: {len(names)} entries")
+          PY
+          echo "core_tag=${CORE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # The upstream repo's ndkVersion/CMake versions are pinned in
+      # tavern-app/app/build.gradle.kts; keep these two strings in sync with it.
+      # AGP 8.5.2's SDK auto-install is not reliable in CI, hence the explicit
+      # sdkmanager call.
+      - name: Install Android NDK and CMake
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK not found (ANDROID_HOME/ANDROID_SDK_ROOT is unset)"
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          # `yes` is killed by SIGPIPE when sdkmanager stops reading; without
+          # pipefail the pipeline reports sdkmanager's status, which is the one
+          # that matters.  This is not error masking: a failed sdkmanager fails
+          # the step.
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --install "ndk;29.0.14206865" "cmake;3.22.1"
+          "$SDKMANAGER" --list_installed | grep -E 'ndk;29\.0\.14206865|cmake;3\.22\.1'
+
+      # Secrets are passed with -P, never written into gradle.properties.
+      # The properties file only carries build options that upstream keeps in a
+      # gitignored local file: AGP 8.x defaults android.useAndroidX to false, so
+      # the build refuses to configure without it.
+      - name: Prepare keystore and Gradle options
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          STCTRL_KEYSTORE_PASSWORD: ${{ secrets.STCTRL_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::KEYSTORE_B64 secret is not set"
+            exit 1
+          fi
+          if [ -z "$STCTRL_KEYSTORE_PASSWORD" ]; then
+            echo "::error::STCTRL_KEYSTORE_PASSWORD secret is not set"
+            exit 1
+          fi
+          mkdir -p upstream-src/tavern-app/keystore
+          printf '%s' "$KEYSTORE_B64" | base64 -d > upstream-src/tavern-app/keystore/release.jks
+          test -s upstream-src/tavern-app/keystore/release.jks
+          keytool -list -keystore upstream-src/tavern-app/keystore/release.jks \
+            -storepass:env STCTRL_KEYSTORE_PASSWORD -alias stctrl > /dev/null
+          echo "keystore decoded and alias stctrl checked"
+
+          cat > upstream-src/tavern-app/gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          kotlin.daemon.jvmargs=-Xmx3g
+          EOF
+
+      - name: Cache Gradle
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ steps.meta.outputs.tag }}-${{ hashFiles('upstream-src/tavern-app/**/*.gradle*', 'upstream-src/tavern-app/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ steps.meta.outputs.tag }}-
+            gradle-${{ runner.os }}-
+
+      - name: Build release APK
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: upstream-src/tavern-app
+        env:
+          STCTRL_KEYSTORE_PASSWORD: ${{ secrets.STCTRL_KEYSTORE_PASSWORD }}
+          STCTRL_KEY_PASSWORD: ${{ secrets.STCTRL_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$STCTRL_KEYSTORE_PASSWORD" ] || [ -z "$STCTRL_KEY_PASSWORD" ]; then
+            echo "::error::STCTRL_KEYSTORE_PASSWORD / STCTRL_KEY_PASSWORD secret is not set"
+            exit 1
+          fi
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain --stacktrace :app:assembleRelease \
+            -PSTCTRL_KEYSTORE_PASSWORD="$STCTRL_KEYSTORE_PASSWORD" \
+            -PSTCTRL_KEY_PASSWORD="$STCTRL_KEY_PASSWORD" \
+            -PSTCTRL_KEY_ALIAS=stctrl
+
+      # build.gradle.kts enables per-ABI splits, so the arm64 output is
+      # app-arm64-v8a-release.apk, not app-release.apk.  Both names are accepted
+      # so an upstream switch back to a universal APK still works.
+      - name: Verify and rename APK
+        id: apk
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          DIST="upstream-src/tavern-app/app/build/outputs/apk/release"
+          ls -la "$DIST"
+          SRC=""
+          for candidate in "$DIST/app-arm64-v8a-release.apk" "$DIST/app-release.apk"; do
+            if [ -f "$candidate" ]; then
+              SRC="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SRC" ]; then
+            echo "::error::No arm64 release APK found in $DIST"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$SRC")
+          echo "APK: $SRC (${SIZE} bytes)"
+          if [ "$SIZE" -lt 100000000 ]; then
+            echo "::error::APK is only ${SIZE} bytes (<100 MB); the LFS payload is probably missing"
+            exit 1
+          fi
+          OUT="ST-Ctrl-${TAG}-arm64.apk"
+          cp "$SRC" "$OUT"
+          # Catch a missing native library or bundled core before publishing.
+          unzip -l "$OUT" | grep -q "lib/arm64-v8a/libnode.so" \
+            || { echo "::error::lib/arm64-v8a/libnode.so is missing from the APK"; exit 1; }
+          unzip -l "$OUT" | grep -q "assets/core/tavern-core.zip" \
+            || { echo "::error::assets/core/tavern-core.zip is missing from the APK"; exit 1; }
+          # 内置核心必须同时能被运行时（chat-memory）和更新校验（memory-engine）使用。
+          python3 - "$OUT" <<'PY'
+          import io, sys, zipfile
+          apk = zipfile.ZipFile(sys.argv[1])
+          inner = zipfile.ZipFile(io.BytesIO(apk.read("assets/core/tavern-core.zip")))
+          names = set(inner.namelist())
+          missing = [n for n in ("server.js", "server-wrapper.cjs",
+                                 "chat-memory/router.cjs", "memory-engine/router.cjs")
+                     if n not in names]
+          if missing:
+              sys.exit(f"bundled core is missing {missing}")
+          print(f"bundled core ok: {len(names)} entries")
+          PY
+          echo "artifact=${OUT}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.apk.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          基于上游 ${UPSTREAM_REPO} 的 ${TAG} 源码重编，版本号与上游一致。
+
+          - 自签名构建：手机上如果装的是作者原版 APK，签名不同，需先卸载（请先备份数据）；之后可直接覆盖安装本仓库发布的版本。
+          - App 与核心的更新检查都已指向 Zrsonist124/stc；核心包在 Releases 的 st-* 标签下。
+          - 构建时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          )
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Release survived a previous failed upload; attach the APK to it.
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --target "$GITHUB_SHA" \
+              --title "ST-Ctrl ${TAG}（自构建）" \
+              --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json tagName,url --jq '.tagName + " " + .url'
