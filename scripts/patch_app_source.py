@@ -5,18 +5,25 @@ Usage:
     python scripts/patch_app_source.py <upstream-source-root>
 
 ``<upstream-source-root>`` is a checkout of wancDDY/ST-Ctrl -- the directory
-that contains ``tavern-app/``.  Only the three update/UI files are edited:
+that contains ``tavern-app/``.  The repository slug appears in the Kotlin
+sources of the update feed and the update checkers:
 
-  * app/src/main/java/com/tavern/app/update/UpdateChecker.kt
-  * app/src/main/java/com/tavern/app/update/AppUpdateChecker.kt
+  * app/src/main/java/com/tavern/app/update/*.kt
+      v2.1.0 and earlier: UpdateChecker.kt, AppUpdateChecker.kt
+      v2.2.0 and later:  ReleaseFeedClient.kt, AppUpdateChecker.kt
   * app/src/main/java/com/tavern/app/console/pages/CoreUpdateScreen.kt
+      v2.1.0 and earlier only, for the "list comes from <repo>" note.
+
+Every file under ``update/`` that mentions the author repository is patched,
+and so is the UI note where it still exists.  The script refuses to run when
+no update source was patched, when the app update checker was not among them,
+or when the author repository is still present after patching: a silent no-op
+after an upstream refactor would publish an APK that still updates from the
+author's repository.
 
 Everything else stays upstream on purpose (memoryModelUrl in
 app/build.gradle.kts, the AGPL source link in LanProxy.kt and
-ABOUT_SOURCE_REPO in SettingsSubPages.kt), so this script refuses to run
-when the expected strings are missing: a silent no-op after an upstream
-layout change would publish an APK that still updates from the author's
-repository.
+ABOUT_SOURCE_REPO in SettingsSubPages.kt).
 
 One build file is edited, and for a build reason rather than a branding one:
 ``tavern-app/app/build.gradle.kts`` ships a prebuilt ``libc++_shared.so`` in
@@ -40,30 +47,20 @@ from pathlib import Path
 OLD_OWNER = b"wancDDY/ST-Ctrl"
 NEW_OWNER = b"Zrsonist124/stc"
 
-# Only CoreUpdateScreen.kt carries this sentence; checking it separately
-# catches a wording change that happens to leave the repository slug alone.
+# The v2.1-era UI note (a superset of the slug above).  Replacing the slug
+# turns it into the new note automatically; this constant is only used to
+# prove the old wording is gone afterwards.
 OLD_NOTE = "wancDDY/ST-Ctrl 的版本发布记录".encode("utf-8")
-NEW_NOTE = "Zrsonist124/stc 的版本发布记录".encode("utf-8")
 
-# (label, path relative to the source root, kind)
-TARGETS = (
-    (
-        "UpdateChecker.kt",
-        "tavern-app/app/src/main/java/com/tavern/app/update/UpdateChecker.kt",
-        "checker",
-    ),
-    (
-        "AppUpdateChecker.kt",
-        "tavern-app/app/src/main/java/com/tavern/app/update/AppUpdateChecker.kt",
-        "checker",
-    ),
-    (
-        "CoreUpdateScreen.kt",
-        "tavern-app/app/src/main/java/com/tavern/app/console/pages/CoreUpdateScreen.kt",
-        "ui",
-    ),
+UPDATE_DIR = "tavern-app/app/src/main/java/com/tavern/app/update"
+UPDATE_FILES = (
+    "tavern-app/app/src/main/java/com/tavern/app/update/ReleaseFeedClient.kt",
+    "tavern-app/app/src/main/java/com/tavern/app/update/UpdateChecker.kt",
+    "tavern-app/app/src/main/java/com/tavern/app/update/AppUpdateChecker.kt",
 )
-
+UI_FILES = (
+    "tavern-app/app/src/main/java/com/tavern/app/console/pages/CoreUpdateScreen.kt",
+)
 
 GRADLE_REL = "tavern-app/app/build.gradle.kts"
 
@@ -84,6 +81,69 @@ PACKAGING_REPLACEMENT = (
     "        }\n"
     "    }\n"
 )
+
+
+def find_targets(root: Path) -> list[Path]:
+    """Every Kotlin file we own: all of update/ plus the legacy UI screen."""
+    targets: list[Path] = []
+    update_dir = root / UPDATE_DIR
+    if update_dir.is_dir():
+        targets.extend(sorted(p for p in update_dir.rglob("*.kt") if p.is_file()))
+    for rel in UI_FILES:
+        path = root / rel
+        if path.is_file():
+            targets.append(path)
+    for rel in UPDATE_FILES:
+        path = root / rel
+        if path.is_file() and path not in targets:
+            targets.append(path)
+    return targets
+
+
+def patch_owner_strings(root: Path, errors: list[str]) -> tuple[int, list[str]]:
+    """Replace the author repository slug in the update/UI sources."""
+    patched_names: list[str] = []
+    total = 0
+    for path in find_targets(root):
+        original = path.read_bytes()
+        count = original.count(OLD_OWNER)
+        if count == 0:
+            continue
+        patched = original.replace(OLD_OWNER, NEW_OWNER)
+        if patched == original:
+            errors.append(f"{path.name}: replacement produced no change")
+            continue
+        path.write_bytes(patched)
+        total += count
+        patched_names.append(path.name)
+        print(f"{path.name}: {count} x {OLD_OWNER.decode()} ({path.relative_to(root).as_posix()})")
+        if OLD_OWNER in patched:
+            errors.append(f"{path.name}: {OLD_OWNER.decode()} is still present after patching")
+        if NEW_OWNER not in patched:
+            errors.append(f"{path.name}: {NEW_OWNER.decode()} is not present after patching")
+        if OLD_NOTE in patched:
+            errors.append(f"{path.name}: old UI wording is still present")
+
+    if total == 0:
+        errors.append(
+            f"no file under {UPDATE_DIR} mentions {OLD_OWNER.decode()} -- upstream "
+            "layout changed or the tree is already patched; refusing to continue"
+        )
+
+    # The core/app release feed must have moved to this repository, and so must
+    # the app update checker.  Check by file name so an upstream rename that
+    # drops one of them fails loudly instead of publishing stale URLs.
+    if not any(name in patched_names for name in ("ReleaseFeedClient.kt", "UpdateChecker.kt")):
+        errors.append(
+            "ReleaseFeedClient.kt / UpdateChecker.kt was not patched -- the core and "
+            "app update feed would still point at the author repository"
+        )
+    if "AppUpdateChecker.kt" not in patched_names:
+        errors.append(
+            "AppUpdateChecker.kt was not patched -- app updates would still point "
+            "at the author repository"
+        )
+    return total, patched_names
 
 
 def patch_gradle_packaging(app_root: Path, errors: list[str]) -> None:
@@ -136,54 +196,7 @@ def main(argv: list[str]) -> int:
         print(f"keystore dir: {keystore_dir} (created)")
 
     errors: list[str] = []
-    total = 0
-
-    for label, rel_path, kind in TARGETS:
-        path = root / rel_path
-        if not path.is_file():
-            errors.append(f"{label}: missing file {path}")
-            print(f"{label}: MISSING ({rel_path})")
-            continue
-
-        original = path.read_bytes()
-        count = original.count(OLD_OWNER)
-        total += count
-        print(f"{label}: {count} x {OLD_OWNER.decode()} ({rel_path})")
-
-        if count == 0:
-            # Already patched or upstream renamed the repository.  Both cases
-            # need a human, and publishing a stale update source is worse than
-            # a red job.
-            errors.append(
-                f"{label}: no {OLD_OWNER.decode()} found -- upstream layout "
-                "changed or the tree is already patched; refusing to continue"
-            )
-            continue
-
-        patched = original.replace(OLD_OWNER, NEW_OWNER)
-        if patched == original:
-            errors.append(f"{label}: replacement produced no change")
-            continue
-        path.write_bytes(patched)
-
-        before = len(errors)
-        if NEW_OWNER not in patched:
-            errors.append(f"{label}: {NEW_OWNER.decode()} is not present after patching")
-        if kind == "checker" and OLD_OWNER in patched:
-            errors.append(f"{label}: {OLD_OWNER.decode()} is still present after patching")
-        if kind == "ui":
-            if OLD_NOTE in patched:
-                errors.append(f"{label}: old UI wording is still present")
-            if NEW_NOTE not in patched:
-                errors.append(f"{label}: new UI wording is missing")
-        if len(errors) == before:
-            print(f"{label}: OK -> {NEW_OWNER.decode()}")
-
-    if errors:
-        print("", file=sys.stderr)
-        for error in errors:
-            print(f"ERROR: {error}", file=sys.stderr)
-        return 1
+    total, patched_names = patch_owner_strings(root, errors)
 
     patch_gradle_packaging(app_root, errors)
     if errors:
@@ -192,7 +205,10 @@ def main(argv: list[str]) -> int:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
-    print(f"done: {total} replacement(s) across {len(TARGETS)} file(s), all checks passed")
+    print(
+        f"done: {total} replacement(s) across {len(patched_names)} file(s), "
+        "all checks passed"
+    )
     return 0
 
 
