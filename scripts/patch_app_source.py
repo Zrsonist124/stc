@@ -25,6 +25,16 @@ Everything else stays upstream on purpose (memoryModelUrl in
 app/build.gradle.kts, the AGPL source link in LanProxy.kt and
 ABOUT_SOURCE_REPO in SettingsSubPages.kt).
 
+One behaviour change rides along with the repository move.  v2.2.0's
+``ReleaseFeedClient`` calls api.github.com unauthenticated and, on HTTP 403
+or 429, throws ``RateLimited``; ``AppUpdateChecker`` then re-throws it when
+its in-memory cache is empty, and the version page shows "查询次数已用完，
+请一小时后再试".  Shared phone/VPN exits burn the 60-requests-per-hour
+quota quickly.  The patch makes the app fall back to the Atom feed on any
+API failure (as it already does for other errors) and removes the
+rate-limit wording from the version page, so a spent API quota costs
+freshness instead of turning the check into a refusal.
+
 One build file is edited, and for a build reason rather than a branding one:
 ``tavern-app/app/build.gradle.kts`` ships a prebuilt ``libc++_shared.so`` in
 ``src/main/jniLibs`` while the CMake build also emits one (AGP's default STL
@@ -81,6 +91,40 @@ PACKAGING_REPLACEMENT = (
     "        }\n"
     "    }\n"
 )
+
+# v2.2.0 AppUpdateChecker: any API failure (including RateLimited) falls back
+# to the Atom feed instead of re-throwing the rate-limit error.
+APP_CHECKER_ANCHOR = (
+    "                try {\n"
+    "                    parseFromApi(ReleaseFeedClient.apiJson(force))\n"
+    "                } catch (e: ReleaseFeedClient.RateLimited) {\n"
+    "                    // The core list and this list share the same feed; what was parsed before\n"
+    "                    // still describes the releases, so a spent quota only costs freshness.\n"
+    "                    cachedReleases ?: throw e\n"
+    "                } catch (_: Exception) {\n"
+    "                    parseFromAtom(ReleaseFeedClient.atomXml(force))\n"
+    "                }\n"
+)
+APP_CHECKER_REPLACEMENT = (
+    "                try {\n"
+    "                    parseFromApi(ReleaseFeedClient.apiJson(force))\n"
+    "                } catch (_: Exception) {\n"
+    "                    parseFromAtom(ReleaseFeedClient.atomXml(force))\n"
+    "                }\n"
+)
+
+RATE_LIMIT_TEXT = "查询次数已用完，请一小时后再试"
+
+VERSION_SCREEN_WORDING = (
+    '        error is ReleaseFeedClient.RateLimited -> "' + RATE_LIMIT_TEXT + '"\n'
+    '        lower.contains("403") || lower.contains("429") -> "' + RATE_LIMIT_TEXT + '"\n'
+)
+VERSION_SCREEN_REPLACEMENT = (
+    '        lower.contains("403") || lower.contains("429") -> "更新服务器繁忙，请稍后重试"\n'
+)
+
+APP_UPDATE_CHECKER_REL = "tavern-app/app/src/main/java/com/tavern/app/update/AppUpdateChecker.kt"
+VERSION_SCREEN_REL = "tavern-app/app/src/main/java/com/tavern/app/console/pages/VersionScreen.kt"
 
 
 def find_targets(root: Path) -> list[Path]:
@@ -168,6 +212,58 @@ def patch_gradle_packaging(app_root: Path, errors: list[str]) -> None:
     print("build.gradle.kts: packaging.jniLibs pickFirsts += **/libc++_shared.so")
 
 
+def patch_rate_limit_fallback(root: Path, errors: list[str]) -> None:
+    """Make a spent GitHub API quota fall back to Atom instead of refusing."""
+    checker = root / APP_UPDATE_CHECKER_REL
+    screen = root / VERSION_SCREEN_REL
+    if not checker.is_file() and not screen.is_file():
+        # v2.1.0 and earlier have no RateLimited path at all.
+        print("rate-limit fallback: not applicable (v2.1-era sources)")
+        return
+    if not checker.is_file():
+        errors.append(f"AppUpdateChecker.kt: missing file {checker}")
+        return
+
+    text = checker.read_bytes().decode("utf-8")
+    if "parseFromAtom(ReleaseFeedClient.atomXml(force))" in text and "ReleaseFeedClient.RateLimited" not in text:
+        print("AppUpdateChecker.kt: Atom fallback already in place")
+    else:
+        anchor = APP_CHECKER_ANCHOR
+        replacement = APP_CHECKER_REPLACEMENT
+        if anchor not in text:
+            anchor = APP_CHECKER_ANCHOR.replace("\n", "\r\n")
+            replacement = APP_CHECKER_REPLACEMENT.replace("\n", "\r\n")
+        if anchor not in text:
+            errors.append(
+                "AppUpdateChecker.kt: the v2.2 RateLimited catch block does not "
+                "match the expected anchor; refusing to guess"
+            )
+        else:
+            checker.write_bytes(text.replace(anchor, replacement).encode("utf-8"))
+            print("AppUpdateChecker.kt: API failures fall back to the Atom feed")
+
+    if screen.is_file():
+        screen_text = screen.read_bytes().decode("utf-8")
+        if RATE_LIMIT_TEXT not in screen_text:
+            print("VersionScreen.kt: rate-limit wording already gone")
+        else:
+            anchor = VERSION_SCREEN_WORDING
+            replacement = VERSION_SCREEN_REPLACEMENT
+            if anchor not in screen_text:
+                anchor = VERSION_SCREEN_WORDING.replace("\n", "\r\n")
+                replacement = VERSION_SCREEN_REPLACEMENT.replace("\n", "\r\n")
+            if anchor not in screen_text:
+                errors.append(
+                    "VersionScreen.kt: the rate-limit wording block does not match "
+                    "the expected anchor; refusing to guess"
+                )
+            else:
+                screen.write_bytes(screen_text.replace(anchor, replacement).encode("utf-8"))
+                print("VersionScreen.kt: rate-limit wording replaced")
+            if RATE_LIMIT_TEXT in screen.read_bytes().decode("utf-8"):
+                errors.append("VersionScreen.kt: rate-limit wording is still present after patching")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: patch_app_source.py <upstream-source-root>", file=sys.stderr)
@@ -199,6 +295,7 @@ def main(argv: list[str]) -> int:
     total, patched_names = patch_owner_strings(root, errors)
 
     patch_gradle_packaging(app_root, errors)
+    patch_rate_limit_fallback(root, errors)
     if errors:
         print("", file=sys.stderr)
         for error in errors:
