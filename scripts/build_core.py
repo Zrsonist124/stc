@@ -69,9 +69,10 @@ DEPS_PRUNE_FILES = {
     "node_modules/sillytavern-transformers/dist/ort-wasm.wasm",
 }
 
-RELEASE_BODY_TEMPLATE = """SillyTavern {version} 移动端兼容核心，由 `build-core` 流水线自动构建。
+RELEASE_BODY_TEMPLATE = """SillyTavern {source_version} 移动端兼容核心{label}，由 `build-core` 流水线自动构建。
 
-- 上游源码：SillyTavern {version}
+- 核心版本：{version}
+- 上游源码：SillyTavern {source_version}
 - 运行时：ST-Ctrl（移动端兼容层 + 内存引擎）
 - 资产：`tavern-core.zip`（App「检查核心更新」使用）
 - 解压后根目录即 `server.js`
@@ -698,9 +699,12 @@ def upstream_release_body(version, token=None):
         return ""
 
 
-def build_release_body(version, upstream):
+def build_release_body(version, upstream, source_version=None):
+    source_version = source_version or version
     upstream = (upstream or "").strip() or "（未获取到上游更新日志）"
-    return RELEASE_BODY_TEMPLATE.format(version=version, upstream=upstream)
+    label = "" if source_version == version else "（补丁构建）"
+    return RELEASE_BODY_TEMPLATE.format(
+        version=version, source_version=source_version, label=label, upstream=upstream)
 
 
 def upload_asset(url, zip_path, token):
@@ -729,7 +733,7 @@ def upload_asset(url, zip_path, token):
     log("上传完成: %s" % (data.get("browser_download_url") or url))
 
 
-def publish_core(zip_path, version, token):
+def publish_core(zip_path, version, token, source_version=None):
     repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
     if not repo or "/" not in repo:
         raise BuildError("发布需要 GITHUB_REPOSITORY（owner/repo）")
@@ -750,12 +754,16 @@ def publish_core(zip_path, version, token):
     elif status != 404:
         raise BuildError("查询 release %s 失败: HTTP %d\n%s" % (tag, status, _text(raw)[:600]))
 
+    source_version = source_version or version
     if release is None:
-        upstream = upstream_release_body(version, token)
+        upstream = upstream_release_body(source_version, token)
+        release_name = "SillyTavern %s（移动端兼容核心）" % source_version
+        if source_version != version:
+            release_name = "SillyTavern %s（移动端兼容核心 %s）" % (source_version, version)
         payload = {
             "tag_name": tag,
-            "name": "SillyTavern %s（移动端兼容核心）" % version,
-            "body": build_release_body(version, upstream),
+            "name": release_name,
+            "body": build_release_body(version, upstream, source_version),
             "draft": False,
             "prerelease": False,
             # 核心 release 不要抢走 App 的 latest。
@@ -782,6 +790,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="构建 ST-Ctrl 移动端兼容的 SillyTavern 核心包")
     parser.add_argument("--version", help="SillyTavern 版本，例如 1.19.1；留空取最新正式版")
+    parser.add_argument(
+        "--source-version",
+        help="构建补丁版时指定上游 SillyTavern 源码版本，例如 --version 1.20.1.1 --source-version 1.20.1；留空与 --version 相同")
     parser.add_argument("--dry-run", action="store_true", help="只构建本地 zip，不发布")
     parser.add_argument("--out-dir", default="dist", help="输出目录（默认 dist）")
     parser.add_argument(
@@ -805,14 +816,17 @@ def main(argv=None):
             version = normalize_version(args.version)
         else:
             version = normalize_version(resolve_latest_stable(token))
+        source_version = normalize_version(args.source_version) if args.source_version else version
         log("目标版本: %s" % version)
+        if source_version != version:
+            log("上游源码版本: %s" % source_version)
 
         downloads = work_root / "downloads"
         downloads.mkdir()
         src_parent = work_root / "src"
         src_parent.mkdir()
 
-        source_zip = download_source(version, downloads)
+        source_zip = download_source(source_version, downloads)
         src_dir = extract_source(source_zip, src_parent)
         overlay_runtime(src_dir)
 
@@ -835,7 +849,7 @@ def main(argv=None):
         else:
             if not token:
                 raise BuildError("发布需要 GITHUB_TOKEN 环境变量")
-            publish_core(out_zip, version, token)
+            publish_core(out_zip, version, token, source_version)
 
         log("完成，耗时 %.1f 秒" % (time.monotonic() - started))
         return 0

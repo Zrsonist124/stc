@@ -17,7 +17,7 @@ APK 的 `assets/core/tavern-core.zip`，这样全新安装就是最新核心，�
 
 ```
 core-runtime/                 # 覆盖到官方 ST 源码上的移动端运行时
-  core-patches.json           #   18 条源码补丁（锚点 old → new）
+  core-patches.json           #   26 条源码补丁（锚点 old → new）
   server-wrapper.cjs, chat-memory/**, public/vue-runtime.js, ...
 scripts/
   build_core.py               # 核心构建 + 发布
@@ -44,6 +44,10 @@ scripts/
 ## 触发与升级方式
 
 - **手动**：Actions → 选 workflow → Run workflow。`build-core` 可以填 `version`（如 `1.19.1`）指定版本，留空则取 SillyTavern 最新正式版。
+- **核心补丁版**：如果要修复已发布的核心，让 App 把补丁识别为新版本，可填四段版本号并另填
+  `source_version` 指定要打补丁的上游源码。例如 `version=1.20.1.1`、`source_version=1.20.1`，
+  会以 SillyTavern 1.20.1 源码和仓库当前运行时/补丁构建并发布 `st-1.20.1.1`。正常构建留空
+  `source_version` 即可。
 - **自动**：
   - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
   - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。
@@ -67,6 +71,9 @@ scripts/
 # 核心：只构建不发布
 python scripts/build_core.py --version 1.19.1 --dry-run --out-dir dist
 
+# 在已发布的 1.20.1 上打补丁，发布供 App 识别的 1.20.1.1 更新
+python scripts/build_core.py --version 1.20.1.1 --source-version 1.20.1 --dry-run --out-dir dist
+
 # App 源码补丁：在 clone 下来的上游源码根目录执行
 python scripts/patch_app_source.py path\to\upstream-src
 ```
@@ -85,9 +92,8 @@ App 构建需要 Git LFS（`jniLibs/**/libnode.so` 是 LFS 文件，111MB）、A
 ## 已知限制（重要）
 
 - **`node_modules` 复用作者的核心包**，不跟 SillyTavern 新版本一起升级。ST 大版本如果新增/升级了依赖，需要在 `scripts/build_core.py` 里改成 `npm install --os=android --cpu=arm64 --ignore-scripts` 并人工验证。补丁锚点失效时脚本会报错退出，不会发布坏包。
-- **App 的补丁清单会被清空**：核心包已带 18 条补丁，`build-app` 会把 APK 里的 `core-patches.json` 写成空清单，避免 App 再拿「未打补丁」的锚点去匹配。
+- **App 的补丁清单会被清空**：核心包已带 26 条补丁，`build-app` 会把 APK 里的 `core-patches.json` 写成空清单，避免 App 再拿「未打补丁」的锚点去匹配。
 - **首次顺序**：先跑 `build-core`（或先手动发一个 `st-*` release），再跑 `build-app`；否则 APK 带的是上游旧核心。
 - App 重编用的是上游源码 + 我们只改更新源；上游如果改了 Gradle/NDK 版本，workflow 里的 NDK 版本号要跟着改。
 - 首次构建会下载 NDK/CMake、Gradle 依赖和 LFS 文件，约 2–3GB，耗时 10–25 分钟；之后有缓存会快很多。
 - 本仓库的运行时文件来自 ST-Ctrl（AGPL-3.0），保留上游 `NOTICE` 与 `LICENSE-AGPL`；核心里包含的 SillyTavern 源码同样遵循其 AGPL 许可。
-
