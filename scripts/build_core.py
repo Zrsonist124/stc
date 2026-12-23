@@ -416,11 +416,24 @@ def load_patches():
     for index, patch in enumerate(patches, 1):
         if not isinstance(patch, dict):
             raise BuildError("core-patches.json 第 %d 条不是对象" % index)
-        for key in ("path", "old", "new"):
-            if not isinstance(patch.get(key), str):
-                raise BuildError("core-patches.json 第 %d 条缺少字符串字段 %s" % (index, key))
-        if not patch["path"] or not patch["old"]:
-            raise BuildError("core-patches.json 第 %d 条的 path/old 为空" % index)
+        if not isinstance(patch.get("path"), str) or not patch["path"]:
+            raise BuildError("core-patches.json 第 %d 条的 path 为空" % index)
+        lengths = {}
+        for key in ("old", "new"):
+            value = patch.get(key)
+            if isinstance(value, str):
+                values = [value]
+            elif isinstance(value, list) and value and all(isinstance(item, str) and item for item in value):
+                values = value
+            else:
+                raise BuildError("core-patches.json 第 %d 条的 %s 必须是字符串或非空字符串数组" % (index, key))
+            if key == "old" and any(not item for item in values):
+                raise BuildError("core-patches.json 第 %d 条含空 old 锚点" % index)
+            lengths[key] = len(values)
+        if lengths["old"] != lengths["new"]:
+            raise BuildError("core-patches.json 第 %d 条的 old/new 变体数量不一致" % index)
+        if "optional" in patch and not isinstance(patch["optional"], bool):
+            raise BuildError("core-patches.json 第 %d 条的 optional 必须是布尔值" % index)
     return patches
 
 
@@ -463,45 +476,76 @@ def apply_patches_to_tree(src_dir, patches):
 
     for index, patch in enumerate(patches, 1):
         rel = patch["path"]
-        old = patch["old"].encode("utf-8")
-        new = patch["new"].encode("utf-8")
+        olds = patch["old"] if isinstance(patch["old"], list) else [patch["old"]]
+        news = patch["new"] if isinstance(patch["new"], list) else [patch["new"]]
+        variants = [(old.encode("utf-8"), new.encode("utf-8")) for old, new in zip(olds, news)]
+        optional = bool(patch.get("optional"))
         blob = blobs[rel]
 
-        # App 的语义：new 已存在就跳过；否则 old 必须逐字节命中。
-        if new and new in blob:
+        # 先判断补丁是否已经应用过（new 命中，含 LF 形式）。
+        already = False
+        for old, new in variants:
+            new_lf = new.replace(b"\r\n", b"\n")
+            if (new and new in blob) or (new_lf != new and new_lf in blob):
+                already = True
+                break
+        if already:
             skipped += 1
             log("  [%02d] 跳过（new 已存在）: %s" % (index, rel))
             continue
+
         # 上游若已合入补丁但用 LF 换行，new 的 CRLF 版本不会命中；
         # 与参考 builder 一致，把 LF 形式规范化为补丁里的 CRLF 形式。
-        new_lf = new.replace(b"\r\n", b"\n")
-        if new_lf != new and new_lf in blob:
-            count = blob.count(new_lf)
-            blobs[rel] = blob.replace(new_lf, new)
-            applied += 1
-            replacements += count
-            log("  [%02d] 应用（new 为 LF，规范化为 CRLF）: %s（%d 处）" % (index, rel, count))
+        normalized_new = False
+        for old, new in variants:
+            new_lf = new.replace(b"\r\n", b"\n")
+            if new_lf != new and new_lf in blob:
+                count = blob.count(new_lf)
+                blob = blob.replace(new_lf, new)
+                blobs[rel] = blob
+                applied += 1
+                replacements += count
+                log("  [%02d] 应用（new 为 LF，规范化为 CRLF）: %s（%d 处）" % (index, rel, count))
+                normalized_new = True
+                break
+        if normalized_new:
             continue
-        if old in blob:
-            count = blob.count(old)
-            blobs[rel] = blob.replace(old, new)
-            applied += 1
-            replacements += count
-            log("  [%02d] 应用: %s（%d 处）" % (index, rel, count))
+
+        done = False
+        for old, new in variants:
+            if old in blob:
+                count = blob.count(old)
+                blob = blob.replace(old, new)
+                blobs[rel] = blob
+                applied += 1
+                replacements += count
+                log("  [%02d] 应用: %s（%d 处）" % (index, rel, count))
+                done = True
+                break
+        if done:
             continue
 
         # codeload 的源码是 LF；chats.js 里两条补丁的锚点带 CRLF。
         # 用 LF 归一化锚点命中后，仍然逐字节写入 new（其中包含 CRLF）。
-        old_lf = old.replace(b"\r\n", b"\n")
-        if old_lf != old and old_lf in blob:
-            count = blob.count(old_lf)
-            blobs[rel] = blob.replace(old_lf, new)
-            applied += 1
-            replacements += count
-            log("  [%02d] 应用（LF 归一化锚点）: %s（%d 处）" % (index, rel, count))
+        for old, new in variants:
+            old_lf = old.replace(b"\r\n", b"\n")
+            if old_lf != old and old_lf in blob:
+                count = blob.count(old_lf)
+                blob = blob.replace(old_lf, new)
+                blobs[rel] = blob
+                applied += 1
+                replacements += count
+                log("  [%02d] 应用（LF 归一化锚点）: %s（%d 处）" % (index, rel, count))
+                done = True
+                break
+        if done:
             continue
 
-        failures.append((index, rel, old, blob))
+        if optional:
+            skipped += 1
+            log("  [%02d] 跳过（可选补丁，当前源码不需要）: %s" % (index, rel))
+            continue
+        failures.append((index, rel, variants[0][0], blob))
 
     if failures:
         for index, rel, old, blob in failures:
