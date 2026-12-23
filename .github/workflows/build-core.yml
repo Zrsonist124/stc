@@ -13,6 +13,11 @@ on:
         required: false
         default: ""
         type: string
+      source_version:
+        description: "Upstream SillyTavern source version for a patch build (e.g. version=1.20.1.1, source_version=1.20.1)."
+        required: false
+        default: ""
+        type: string
       dry_run:
         description: "Build the zip only; do not create a release."
         required: false
@@ -47,6 +52,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_VERSION: ${{ inputs.source_version }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           PYTHONUNBUFFERED: "1"
         run: |
@@ -54,6 +60,9 @@ jobs:
           args=(--out-dir dist)
           if [ -n "${INPUT_VERSION:-}" ]; then
             args+=(--version "$INPUT_VERSION")
+          fi
+          if [ -n "${INPUT_SOURCE_VERSION:-}" ]; then
+            args+=(--source-version "$INPUT_SOURCE_VERSION")
           fi
           if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
             args+=(--dry-run)
