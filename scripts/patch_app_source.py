@@ -2,7 +2,7 @@
 """Point the ST-Ctrl Android app's update checks at Zrsonist124/stc.
 
 Usage:
-    python scripts/patch_app_source.py <upstream-source-root>
+    python scripts/patch_app_source.py <upstream-source-root> [--app-version X.Y.Z]
 
 ``<upstream-source-root>`` is a checkout of wancDDY/ST-Ctrl -- the directory
 that contains ``tavern-app/``.  The repository slug appears in the Kotlin
@@ -21,11 +21,16 @@ or when the author repository is still present after patching: a silent no-op
 after an upstream refactor would publish an APK that still updates from the
 author's repository.
 
+``--app-version`` publishes a patched build under a new app version while
+keeping the upstream clone unchanged.  It sets ``versionName`` and increments
+the upstream ``versionCode`` by one, so Android accepts it as an installable
+upgrade and the in-app update checker sees a newer release.
+
 Everything else stays upstream on purpose (memoryModelUrl in
 app/build.gradle.kts, the AGPL source link in LanProxy.kt and
 ABOUT_SOURCE_REPO in SettingsSubPages.kt).
 
-One behaviour change rides along with the repository move.  v2.2.0's
+Two behaviour changes ride along with the repository move.  v2.2.0's
 ``ReleaseFeedClient`` calls api.github.com unauthenticated and, on HTTP 403
 or 429, throws ``RateLimited``; ``AppUpdateChecker`` then re-throws it when
 its in-memory cache is empty, and the version page shows "查询次数已用完，
@@ -34,6 +39,13 @@ quota quickly.  The patch makes the app fall back to the Atom feed on any
 API failure (as it already does for other errors) and removes the
 rate-limit wording from the version page, so a spent API quota costs
 freshness instead of turning the check into a refusal.
+
+The Atom feed describes an entry with its release name in ``<title>``, not
+its tag.  Those names are human-readable titles, while the tag lives in the
+entry link (``/releases/tag/<tag>``).  Both upstream v2.2 parsers treated
+the title as the tag, so the fallback showed fragments of release names as
+versions and could no longer tell that an update existed.  The patch reads
+the tag from the link for both the core and the app lists.
 
 One build file is edited, and for a build reason rather than a branding one:
 ``tavern-app/app/build.gradle.kts`` ships a prebuilt ``libc++_shared.so`` in
@@ -112,6 +124,75 @@ APP_CHECKER_REPLACEMENT = (
     "                    parseFromAtom(ReleaseFeedClient.atomXml(force))\n"
     "                }\n"
 )
+
+# Upstream v2.2.0 AppUpdateChecker Atom parser.  It is replaced before the
+# repository slug replacement below, hence the old owner in the two URLs.
+APP_ATOM_ANCHOR = """    // Atom feed (fallback)
+    private fun parseFromAtom(body: String): List<AppRelease> {
+        val entryRegex = Regex("<entry>.*?</entry>", RegexOption.DOT_MATCHES_ALL)
+        val releases = entryRegex.findAll(body).mapNotNull { match ->
+            val entry = match.value
+            val title = Regex("<title>(.*?)</title>").find(entry)?.groupValues?.get(1)?.trim()
+                ?: return@mapNotNull null
+            // Only v-tags (app releases), not st-tags
+            if (title.startsWith("st-", ignoreCase = true)) return@mapNotNull null
+            val version = title.trimStart('v', 'V', ' ')
+            val content = Regex("<content[^>]*>(.*?)</content>", RegexOption.DOT_MATCHES_ALL)
+                .find(entry)?.groupValues?.get(1)?.trim() ?: ""
+            val changelog = cleanChangelog(content)
+            val downloadUrl = "https://github.com/wancDDY/ST-Ctrl/releases/tag/$title"
+            val abiName = preferredAbiName()
+            // Best-effort guess; the API path is preferred for the real name.
+            val directUrl = if (abiName == null) {
+                downloadUrl
+            } else {
+                "https://github.com/wancDDY/ST-Ctrl/releases/download/$title/ST-Ctrl-$title-$abiName.apk"
+            }
+            AppRelease(version = version, downloadUrl = downloadUrl,
+                directDownloadUrl = directUrl, changelog = changelog)
+        }.toList()
+        if (releases.isEmpty()) throw Exception("未找到发布版本")
+        val sorted = releases.sortedWith { left, right ->
+            VersionComparator.compare(right.version, left.version)
+        }
+        cachedReleases = sorted
+        return sorted
+    }
+"""
+
+APP_ATOM_REPLACEMENT = r"""    // Atom feed (fallback). Entry titles are release names, not tags.
+    private fun parseFromAtom(body: String): List<AppRelease> {
+        val entryRegex = Regex("<entry>.*?</entry>", RegexOption.DOT_MATCHES_ALL)
+        val releases = entryRegex.findAll(body).mapNotNull { match ->
+            val entry = match.value
+            val link = Regex("<link[^>]*href=\"([^\"]+)\"").find(entry)?.groupValues?.get(1) ?: ""
+            val tag = link.substringAfter("/releases/tag/", "")
+                .substringBefore("?").substringBefore("#").trimEnd('/')
+            // Only v-tags (app releases), not st-tags
+            if (tag.isEmpty() || tag.startsWith("st-", ignoreCase = true)) return@mapNotNull null
+            val version = tag.trimStart('v', 'V', ' ')
+            val content = Regex("<content[^>]*>(.*?)</content>", RegexOption.DOT_MATCHES_ALL)
+                .find(entry)?.groupValues?.get(1)?.trim() ?: ""
+            val changelog = cleanChangelog(content)
+            val downloadUrl = "https://github.com/wancDDY/ST-Ctrl/releases/tag/$tag"
+            val abiName = preferredAbiName()
+            // Best-effort guess; the API path is preferred for the real name.
+            val directUrl = if (abiName == null) {
+                downloadUrl
+            } else {
+                "https://github.com/wancDDY/ST-Ctrl/releases/download/$tag/ST-Ctrl-$tag-$abiName.apk"
+            }
+            AppRelease(version = version, downloadUrl = downloadUrl,
+                directDownloadUrl = directUrl, changelog = changelog)
+        }.toList()
+        if (releases.isEmpty()) throw Exception("未找到发布版本")
+        val sorted = releases.sortedWith { left, right ->
+            VersionComparator.compare(right.version, left.version)
+        }
+        cachedReleases = sorted
+        return sorted
+    }
+"""
 
 RATE_LIMIT_TEXT = "查询次数已用完，请一小时后再试"
 
@@ -226,14 +307,14 @@ object CoreReleaseChecker {
         val entryRegex = Regex("<entry>.*?</entry>", RegexOption.DOT_MATCHES_ALL)
         val releases = entryRegex.findAll(body).mapNotNull { match ->
             val entry = match.value
-            val title = Regex("<title>(.*?)</title>").find(entry)?.groupValues?.get(1)?.trim()
-                ?: return@mapNotNull null
-            if (!title.startsWith("st-", ignoreCase = true)) return@mapNotNull null
             val link = Regex("<link[^>]*href=\"([^\"]+)\"").find(entry)?.groupValues?.get(1) ?: ""
+            val tag = link.substringAfter("/releases/tag/", "")
+                .substringBefore("?").substringBefore("#").trimEnd('/')
+            if (tag.isEmpty() || !tag.startsWith("st-", ignoreCase = true)) return@mapNotNull null
             val base = link.substringBefore("/releases/tag/")
-            val version = title.substring(3)
-            val directUrl = "${base.ifEmpty { REPO_BASE }}/releases/download/$title/tavern-core.zip"
-            CoreRelease(version = version, tag = title, downloadUrl = directUrl)
+            val version = tag.substring(3)
+            val directUrl = "${base.ifEmpty { REPO_BASE }}/releases/download/$tag/tavern-core.zip"
+            CoreRelease(version = version, tag = tag, downloadUrl = directUrl)
         }.toList()
         if (releases.isEmpty()) throw Exception("未找到核心发布版本")
         val sorted = releases.sortedWith { left, right -> VersionComparator.compare(right.version, left.version) }
@@ -983,6 +1064,35 @@ def patch_rate_limit_fallback(root: Path, errors: list[str]) -> None:
                 errors.append("VersionScreen.kt: rate-limit wording is still present after patching")
 
 
+def patch_atom_feed_tags(root: Path, errors: list[str]) -> None:
+    """Read the real release tag from Atom links rather than display titles."""
+    checker = root / APP_UPDATE_CHECKER_REL
+    if not checker.is_file():
+        print("Atom tag parsing: not applicable (no AppUpdateChecker.kt)")
+        return
+    text = checker.read_bytes().decode("utf-8")
+    if "ReleaseFeedClient.atomXml" not in text:
+        print("Atom tag parsing: not applicable (v2.1-era sources)")
+        return
+    anchor = APP_ATOM_ANCHOR
+    replacement = APP_ATOM_REPLACEMENT
+    if anchor not in text:
+        anchor = APP_ATOM_ANCHOR.replace("\n", "\r\n")
+        replacement = APP_ATOM_REPLACEMENT.replace("\n", "\r\n")
+    if anchor not in text:
+        errors.append(
+            "AppUpdateChecker.kt: the v2.2 Atom parser does not match the expected "
+            "anchor; refusing to guess"
+        )
+        return
+    patched = text.replace(anchor, replacement, 1)
+    checker.write_bytes(patched.encode("utf-8"))
+    if 'val tag = link.substringAfter("/releases/tag/", "")' not in patched:
+        errors.append("AppUpdateChecker.kt: Atom tag fix missing after patching")
+        return
+    print("AppUpdateChecker.kt: Atom entries use the tag from their link")
+
+
 CORE_SUPPORT_KT_REL = UPDATE_DIR + "/CoreUpdateSupport.kt"
 ASSET_EXTRACTOR_REL = "tavern-app/app/src/main/java/com/tavern/app/util/AssetExtractor.kt"
 
@@ -1139,12 +1249,50 @@ def patch_core_update_features(root: Path, errors: list[str]) -> None:
                 print("AssetExtractor.kt: manual core updates now win over the bundled version")
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: patch_app_source.py <upstream-source-root>", file=sys.stderr)
-        return 2
+def patch_app_version(root: Path, errors: list[str], version: str) -> None:
+    if not version:
+        return
+    import re
 
-    root = Path(argv[1]).expanduser().resolve()
+    if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
+        errors.append(f"invalid --app-version {version!r}; expected 2 to 4 numeric components, e.g. 2.2.1")
+        return
+    gradle = root / GRADLE_REL
+    if not gradle.is_file():
+        errors.append(f"app version: missing {gradle}")
+        return
+    text = gradle.read_bytes().decode("utf-8")
+    name_pattern = re.compile(r'(?m)^(\s*versionName\s*=\s*")([^"]+)(")')
+    code_pattern = re.compile(r"(?m)^(\s*versionCode\s*=\s*)(\d+)(\s*)$")
+    name_match = name_pattern.search(text)
+    code_match = code_pattern.search(text)
+    if not name_match or not code_match:
+        errors.append("app version: versionName/versionCode anchors do not match; refusing to guess")
+        return
+    old_name = name_match.group(2)
+    old_code = int(code_match.group(2))
+    new_code = old_code + 1
+    text, name_count = name_pattern.subn(lambda m: f"{m.group(1)}{version}{m.group(3)}", text, count=1)
+    text, code_count = code_pattern.subn(lambda m: f"{m.group(1)}{new_code}{m.group(3)}", text, count=1)
+    if name_count != 1 or code_count != 1:
+        errors.append("app version: expected exactly one versionName/versionCode match")
+        return
+    gradle.write_bytes(text.encode("utf-8"))
+    print(f"app/build.gradle.kts: versionName {old_name} -> {version}, versionCode {old_code} -> {new_code}")
+
+
+def main(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Patch an upstream ST-Ctrl checkout for Zrsonist124/stc")
+    parser.add_argument("root", help="upstream source root containing tavern-app/")
+    parser.add_argument("--app-version", default="", help="new numeric versionName, e.g. 2.2.1; auto-increments versionCode")
+    args = parser.parse_args(argv[1:])
+    app_version = args.app_version.strip()
+    if app_version[:1] in ("v", "V"):
+        app_version = app_version[1:]
+
+    root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
         print(f"ERROR: source root does not exist: {root}", file=sys.stderr)
         return 1
@@ -1167,11 +1315,13 @@ def main(argv: list[str]) -> int:
         print(f"keystore dir: {keystore_dir} (created)")
 
     errors: list[str] = []
+    patch_atom_feed_tags(root, errors)
     total, patched_names = patch_owner_strings(root, errors)
 
     patch_gradle_packaging(app_root, errors)
     patch_rate_limit_fallback(root, errors)
     patch_core_update_features(root, errors)
+    patch_app_version(root, errors, app_version)
     if errors:
         print("", file=sys.stderr)
         for error in errors:

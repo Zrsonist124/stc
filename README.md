@@ -5,7 +5,7 @@
 | 流水线 | 产物 | tag | 资产 | 谁在用 |
 | --- | --- | --- | --- | --- |
 | `build-core` | SillyTavern 官方源码 + 移动端运行时的**核心 zip** | `st-<版本>`，如 `st-1.19.1` | `tavern-core.zip` | App 的「检查核心更新」 |
-| `build-app` | 由上游 [wancDDY/ST-Ctrl](https://github.com/wancDDY/ST-Ctrl) 源码重编、签名、换过更新源的 **APK** | 与上游相同，如 `v2.1.0` | `ST-Ctrl-<tag>-arm64.apk` | App 的「检查 App 更新」 |
+| `build-app` | 由上游 [wancDDY/ST-Ctrl](https://github.com/wancDDY/ST-Ctrl) 源码重编、签名、换过更新源并修复更新解析的 **APK** | 默认与上游相同，如 `v2.1.0`；可填 `app_version` 发布修复版 | `ST-Ctrl-<tag>-arm64.apk` | App 的「检查 App 更新」 |
 
 两者都发布在本仓库的 Releases 里。App 按 tag 区分：`st-` 开头是核心，其余是 App。
 
@@ -44,6 +44,12 @@ scripts/
 ## 触发与升级方式
 
 - **手动**：Actions → 选 workflow → Run workflow。`build-core` 可以填 `version`（如 `1.19.1`）指定版本，留空则取 SillyTavern 最新正式版。
+- **App 修复版（v2.2.1）**：`build-app` 的手动运行参数已经默认填好 `tag=v2.2.0`、
+  `app_version=2.2.1`。在 Actions 里打开 `build-app` → Run workflow，保持默认值并运行即可
+  （不需要先手动上传 APK，也不需要勾选 `force`）。工作流会从上游 `v2.2.0` 源码构建，
+  将 APK 的 `versionName` 改为 `2.2.1`、`versionCode` 加 1，并发布为 `v2.2.1`
+  （资产 `ST-Ctrl-v2.2.1-arm64.apk`）。不填 `app_version` 时保持原来的行为：版本号和上游一致。
+  这个发布仍使用已配置的签名密钥，手机上的旧 App 可以直接覆盖升级，也会被「检查 App 更新」发现。
 - **核心补丁版**：如果要修复已发布的核心，让 App 把补丁识别为新版本，可填四段版本号并另填
   `source_version` 指定要打补丁的上游源码。例如 `version=1.20.1.1`、`source_version=1.20.1`，
   会以 SillyTavern 1.20.1 源码和仓库当前运行时/补丁构建并发布 `st-1.20.1.1`。正常构建留空
@@ -51,9 +57,21 @@ scripts/
 - **自动**：
   - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
   - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。
+    目前上游最新仍是 `v2.2.0`，所以第一次自动运行会改为构建并发布修复版 `v2.2.1`；
+    发布成功后再次运行会跳过，直到上游发布更高版本再按上游版本号构建。
+  - 推送到 `main` 且修改了 `build-app.yml` 或 `patch_app_source.py` 时也会自动运行 `build-app`，
+    因此把本次修复提交到 GitHub 后不需要手动上传任何东西。
 - **App 内**：「检查核心更新」只看 `st-*`，「检查 App 更新」只看非 `st-*`。所以核心与 App 是**分开升级**的。
 
 核心更新日志直接取 release body；`build-core` 会把上游 SillyTavern 的 release 说明一起写进去。
+
+### App 更新列表为什么曾漏掉新版本
+
+v2.2.0 的 Atom 兜底解析曾把 `<entry><title>` 当成 release tag。GitHub 的 Atom 标题实际是
+release 标题，例如 `ST Ctrl v2.2.0`；结果版本字符串变成无法正确比较的展示标题，
+界面就可能显示「已是最新版本」。`patch_app_source.py` 现在从
+`<link href=".../releases/tag/…">` 取 tag，App 只收非 `st-*`，核心只收 `st-*`；API 路径不变。
+发布 release 时仍建议 tag 使用 `v<版本>`、标题使用 `ST Ctrl v<版本>`。
 
 ### 核心包为什么同时有 chat-memory/ 和 memory-engine/
 
@@ -76,6 +94,9 @@ python scripts/build_core.py --version 1.20.1.1 --source-version 1.20.1 --dry-ru
 
 # App 源码补丁：在 clone 下来的上游源码根目录执行
 python scripts/patch_app_source.py path\to\upstream-src
+
+# 给 App 源码打补丁并发布为修复版（versionCode 自动加 1）
+python scripts/patch_app_source.py path\to\upstream-src --app-version 2.2.1
 ```
 
 核心构建需要联网（SillyTavern 源码、作者仓库的 `tavern-core.zip` 用来复用 Android 可用的 `node_modules`）。

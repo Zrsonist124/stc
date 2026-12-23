@@ -5,6 +5,12 @@ name: build-app
 # update endpoints pointed at this repository.  Core (st-*) and app (v*) builds
 # are separate: this workflow only looks at releases that ship an arm64 APK.
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-app.yml"
+      - "scripts/patch_app_source.py"
   schedule:
     # Daily at 05:00 UTC, one hour after the core build, so the two do not
     # compete for runners or LFS bandwidth.
@@ -14,7 +20,12 @@ on:
       tag:
         description: "Upstream app tag to rebuild (e.g. v2.1.0). Leave empty for the latest release."
         required: false
-        default: ""
+        default: "v2.2.0"
+        type: string
+      app_version:
+        description: "Fixed release version. Sets versionName and increments versionCode; publishes under v<app_version>. Leave empty to use the upstream version."
+        required: false
+        default: "2.2.1"
         type: string
       force:
         description: "Rebuild even when the tag already has an APK. Replaces the existing asset."
@@ -37,6 +48,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: wancDDY/ST-Ctrl
+      # The next scheduled run publishes the fixed 2.2.1 from upstream 2.2.0.
+      # This only applies while 2.2.0 is the latest upstream tag, so later
+      # upstream releases still build under their own version.
+      FIXED_SOURCE_TAG: v2.2.0
+      FIXED_APP_VERSION: 2.2.1
 
     steps:
       - name: Checkout this repository
@@ -46,6 +62,7 @@ jobs:
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_APP_VERSION: ${{ inputs.app_version }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -125,9 +142,27 @@ jobs:
           if not valid_tag(tag):
               sys.exit(f"Upstream returned an invalid tag: {tag!r}")
 
-          print(f"resolved upstream tag={tag} asset={asset}")
+          source_tag = tag
+          version = os.environ.get("INPUT_APP_VERSION", "").strip()
+          requested_tag = os.environ.get("INPUT_TAG", "").strip()
+          if (
+              not version
+              and not requested_tag
+              and os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "push")
+              and source_tag == os.environ.get("FIXED_SOURCE_TAG")
+          ):
+              version = os.environ.get("FIXED_APP_VERSION", "")
+          if version.startswith(("v", "V")):
+              version = version[1:]
+          if version:
+              if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
+                  sys.exit(f"Invalid app_version input: {version!r}; expected e.g. 2.2.1")
+              tag = f"v{version}"
+              asset = f"ST-Ctrl-{tag}-arm64.apk"
+
+          print(f"resolved upstream tag={source_tag} asset={asset} release tag={tag} app version={version or '(upstream)'}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"tag={tag}\nasset={asset}\n")
+              out.write(f"tag={tag}\nsource_tag={source_tag}\napp_version={version}\nasset={asset}\n")
           PY
 
       # A release that already has the APK means this version is done.  Checking
@@ -156,7 +191,7 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${{ steps.meta.outputs.source_tag }}"
           git clone --depth 1 --branch "$TAG" \
             "https://github.com/${UPSTREAM_REPO}.git" upstream-src
           cd upstream-src
@@ -179,9 +214,11 @@ jobs:
 
       - name: Patch update endpoints to Zrsonist124/stc
         if: steps.gate.outputs.skip != 'true'
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
         run: |
           set -euo pipefail
-          python3 scripts/patch_app_source.py upstream-src
+          python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION"
           git -C upstream-src --no-pager diff --stat
 
       # 让 APK 自带的核心 = 本仓库最新 st-* 核心。除了「全新安装就是新版」之外，
@@ -377,11 +414,18 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_TAG: ${{ steps.meta.outputs.source_tag }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
           ASSET: ${{ steps.apk.outputs.artifact }}
         run: |
           set -euo pipefail
+          if [ -n "$APP_VERSION" ]; then
+            RELEASE_BASIS="基于上游 ${UPSTREAM_REPO} 的 ${SOURCE_TAG} 源码重编，修复版版本号为 ${APP_VERSION}（原上游版本号 ${SOURCE_TAG#v}）。"
+          else
+            RELEASE_BASIS="基于上游 ${UPSTREAM_REPO} 的 ${TAG} 源码重编，版本号与上游一致。"
+          fi
           NOTES=$(cat <<EOF
-          基于上游 ${UPSTREAM_REPO} 的 ${TAG} 源码重编，版本号与上游一致。
+          ${RELEASE_BASIS}
 
           - 自签名构建：手机上如果装的是作者原版 APK，签名不同，需先卸载（请先备份数据）；之后可直接覆盖安装本仓库发布的版本。
           - App 与核心的更新检查都已指向 Zrsonist124/stc；核心包在 Releases 的 st-* 标签下。
