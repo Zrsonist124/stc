@@ -220,6 +220,7 @@ import com.tavern.app.node.NodeRunner
 import com.tavern.app.node.NodeState
 import com.tavern.app.util.AssetExtractor
 import com.tavern.app.util.FileUtils
+import com.tavern.app.util.JsonUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -246,6 +247,39 @@ data class CoreRelease(
     val tag: String,
     val downloadUrl: String,
 )
+
+/**
+ * Reads the core version that is actually installed on disk.
+ *
+ * [AssetExtractor] records every installed core (bundled or manually downloaded)
+ * in core_version.txt inside filesDir.  package.json is only the fallback for a
+ * checkout that has not recorded its version yet.
+ */
+object CoreVersionReader {
+    fun readInstalled(context: Context): String {
+        val recorded = runCatching {
+            File(context.filesDir, "core_version.txt").readText().trim()
+        }.getOrDefault("")
+        if (recorded.isNotEmpty()) return recorded
+        return runCatching {
+            JsonUtil.readVersion(File(AssetExtractor.getCoreDir(context), "package.json"), "")
+        }.getOrDefault("")
+    }
+
+    fun isManual(context: Context): Boolean {
+        val flag = runCatching {
+            File(context.filesDir, "core_manual_update.txt").readText().trim()
+        }.getOrDefault("")
+        if (flag.isEmpty()) return false
+        val appVersion = runCatching {
+            context.packageManager
+                .getPackageInfo(context.packageName, 0)
+                .versionName
+                ?: ""
+        }.getOrDefault("")
+        return flag == appVersion
+    }
+}
 
 object CoreReleaseChecker {
     private const val REPO_BASE = "https://github.com/Zrsonist124/stc"
@@ -654,6 +688,7 @@ CORE_IMPORTS_ADDITION = r"""
 import com.tavern.app.update.CoreRelease
 import com.tavern.app.update.CoreReleaseChecker
 import com.tavern.app.update.CoreUpdateController
+import com.tavern.app.update.CoreVersionReader
 """
 
 CORE_STATE_BLOCK = r"""
@@ -672,10 +707,7 @@ CORE_STATE_BLOCK = r"""
     fun refreshCoreVersion() {
         scope.launch {
             coreVersion = withContext(Dispatchers.IO) {
-                runCatching {
-                    com.tavern.app.util.JsonUtil.readVersion(
-                        java.io.File(AssetExtractor.getCoreDir(ctx), "package.json"), "")
-                }.getOrDefault("")
+                CoreVersionReader.readInstalled(ctx)
             }
         }
     }
@@ -1101,6 +1133,42 @@ CORE_IMPORTS_REPLACEMENT = CORE_IMPORTS_ANCHOR + CORE_IMPORTS_ADDITION
 
 CORE_STATE_ANCHOR = "    var showCancelDownload by remember { mutableStateOf(false) }\n"
 
+CORE_VERSION_INIT_ANCHOR = (
+    '    var coreVersion by remember { mutableStateOf("") }\n'
+    '    LaunchedEffect(Unit) {\n'
+    '        coreVersion = withContext(Dispatchers.IO) {\n'
+    '            runCatching {\n'
+    '                com.tavern.app.util.JsonUtil.readVersion(\n'
+    '                    java.io.File(AssetExtractor.getCoreDir(ctx), "package.json"), "")\n'
+    '            }.getOrDefault("")\n'
+    '        }\n'
+    '    }\n'
+)
+CORE_VERSION_INIT_REPLACEMENT = (
+    '    var coreVersion by remember { mutableStateOf("") }\n'
+    '    // [stc-patch:core-updates] show the installed core, including manual updates\n'
+    '    LaunchedEffect(Unit) {\n'
+    '        coreVersion = withContext(Dispatchers.IO) {\n'
+    '            CoreVersionReader.readInstalled(ctx)\n'
+    '        }\n'
+    '    }\n'
+)
+
+CORE_REVISION_ANCHOR = "    val coreRevision = remember { AssetExtractor.readBundledRevision(ctx) }\n"
+CORE_REVISION_REPLACEMENT = (
+    "    val coreRevision = remember { AssetExtractor.readBundledRevision(ctx) }\n"
+    "    val coreIsManual = remember { CoreVersionReader.isManual(ctx) }\n"
+)
+
+CORE_SUBTITLE_ANCHOR = '                                "内置在应用里，随应用版本一起更新，修订 $coreRevision。",\n'
+CORE_SUBTITLE_REPLACEMENT = (
+    '                                if (coreIsManual) {\n'
+    '                                    "通过手动更新安装，随应用版本一起检查更新，修订 $coreRevision。"\n'
+    '                                } else {\n'
+    '                                    "内置在应用里，随应用版本一起更新，修订 $coreRevision。"\n'
+    '                                },\n'
+)
+
 CORE_UI_ANCHOR = '            AppSectionLabel("应用更新", horizontalInset = 0.dp)\n'
 CORE_UI_REPLACEMENT = CORE_UI_BLOCK + "\n" + CORE_UI_ANCHOR
 
@@ -1203,7 +1271,10 @@ def patch_core_update_features(root: Path, errors: list[str]) -> None:
         else:
             steps = (
                 ("imports", CORE_IMPORTS_ANCHOR, CORE_IMPORTS_REPLACEMENT),
+                ("core revision state", CORE_REVISION_ANCHOR, CORE_REVISION_REPLACEMENT),
+                ("core version initial read", CORE_VERSION_INIT_ANCHOR, CORE_VERSION_INIT_REPLACEMENT),
                 ("state", CORE_STATE_ANCHOR, CORE_STATE_ANCHOR + CORE_STATE_BLOCK),
+                ("core subtitle", CORE_SUBTITLE_ANCHOR, CORE_SUBTITLE_REPLACEMENT),
                 ("core UI", CORE_UI_ANCHOR, CORE_UI_REPLACEMENT),
                 ("app versions", APP_BUTTON_ANCHOR, APP_BUTTON_REPLACEMENT),
                 ("rollback check", DOWNLOAD_CHECK_ANCHOR, DOWNLOAD_CHECK_REPLACEMENT),
@@ -1221,7 +1292,14 @@ def patch_core_update_features(root: Path, errors: list[str]) -> None:
                 print("VersionScreen.kt: core update, core rollback and App rollback UI added")
 
         final_screen = screen.read_bytes().decode("utf-8")
-        for marker in ("stc-patch:core-updates", "检查核心更新", "选择核心版本", "选择 App 版本"):
+        for marker in (
+            "stc-patch:core-updates",
+            "CoreVersionReader.readInstalled(ctx)",
+            "CoreVersionReader.isManual(ctx)",
+            "检查核心更新",
+            "选择核心版本",
+            "选择 App 版本",
+        ):
             if marker not in final_screen:
                 errors.append("VersionScreen.kt: expected marker missing after patching: " + marker)
         if "下载包版本不高于当前版本" in final_screen:
@@ -1249,13 +1327,16 @@ def patch_core_update_features(root: Path, errors: list[str]) -> None:
                 print("AssetExtractor.kt: manual core updates now win over the bundled version")
 
 
-def patch_app_version(root: Path, errors: list[str], version: str) -> None:
+def patch_app_version(root: Path, errors: list[str], version: str, version_code: str = "") -> None:
     if not version:
         return
     import re
 
     if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
         errors.append(f"invalid --app-version {version!r}; expected 2 to 4 numeric components, e.g. 2.2.1")
+        return
+    if version_code and not re.fullmatch(r"\d+", version_code):
+        errors.append(f"invalid --version-code {version_code!r}; expected a positive integer")
         return
     gradle = root / GRADLE_REL
     if not gradle.is_file():
@@ -1271,7 +1352,10 @@ def patch_app_version(root: Path, errors: list[str], version: str) -> None:
         return
     old_name = name_match.group(2)
     old_code = int(code_match.group(2))
-    new_code = old_code + 1
+    new_code = int(version_code) if version_code else old_code + 1
+    if new_code <= 0:
+        errors.append(f"invalid --version-code {version_code!r}; expected a positive integer")
+        return
     text, name_count = name_pattern.subn(lambda m: f"{m.group(1)}{version}{m.group(3)}", text, count=1)
     text, code_count = code_pattern.subn(lambda m: f"{m.group(1)}{new_code}{m.group(3)}", text, count=1)
     if name_count != 1 or code_count != 1:
@@ -1287,10 +1371,15 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Patch an upstream ST-Ctrl checkout for Zrsonist124/stc")
     parser.add_argument("root", help="upstream source root containing tavern-app/")
     parser.add_argument("--app-version", default="", help="new numeric versionName, e.g. 2.2.1; auto-increments versionCode")
+    parser.add_argument("--version-code", default="", help="explicit positive integer versionCode; must exceed the installed build")
     args = parser.parse_args(argv[1:])
     app_version = args.app_version.strip()
     if app_version[:1] in ("v", "V"):
         app_version = app_version[1:]
+    app_version_code = args.version_code.strip()
+    if app_version_code and not app_version:
+        print("ERROR: --version-code requires --app-version", file=sys.stderr)
+        return 1
 
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
@@ -1321,7 +1410,7 @@ def main(argv: list[str]) -> int:
     patch_gradle_packaging(app_root, errors)
     patch_rate_limit_fallback(root, errors)
     patch_core_update_features(root, errors)
-    patch_app_version(root, errors, app_version)
+    patch_app_version(root, errors, app_version, app_version_code)
     if errors:
         print("", file=sys.stderr)
         for error in errors:

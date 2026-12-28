@@ -23,9 +23,14 @@ on:
         default: "v2.2.0"
         type: string
       app_version:
-        description: "Fixed release version. Sets versionName and increments versionCode; publishes under v<app_version>. Leave empty to use the upstream version."
+        description: "Fixed release version. Sets versionName; versionCode uses version_code when given, otherwise increments the source versionCode. Publishes under v<app_version>. Leave empty to use the upstream version."
         required: false
-        default: "2.2.1"
+        default: "2.2.2"
+        type: string
+      version_code:
+        description: "Explicit positive integer versionCode. Must exceed the versionCode of any installed build. Leave empty to auto-increment (or use the fixed value for the fixed release version)."
+        required: false
+        default: "12"
         type: string
       force:
         description: "Rebuild even when the tag already has an APK. Replaces the existing asset."
@@ -48,11 +53,12 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: wancDDY/ST-Ctrl
-      # The next scheduled run publishes the fixed 2.2.1 from upstream 2.2.0.
+      # The next scheduled run publishes the fixed 2.2.2 from upstream 2.2.0.
       # This only applies while 2.2.0 is the latest upstream tag, so later
       # upstream releases still build under their own version.
       FIXED_SOURCE_TAG: v2.2.0
-      FIXED_APP_VERSION: 2.2.1
+      FIXED_APP_VERSION: 2.2.2
+      FIXED_VERSION_CODE: "12"
 
     steps:
       - name: Checkout this repository
@@ -63,6 +69,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_APP_VERSION: ${{ inputs.app_version }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -144,6 +151,7 @@ jobs:
 
           source_tag = tag
           version = os.environ.get("INPUT_APP_VERSION", "").strip()
+          version_code = os.environ.get("INPUT_VERSION_CODE", "").strip()
           requested_tag = os.environ.get("INPUT_TAG", "").strip()
           if (
               not version
@@ -152,6 +160,7 @@ jobs:
               and source_tag == os.environ.get("FIXED_SOURCE_TAG")
           ):
               version = os.environ.get("FIXED_APP_VERSION", "")
+              version_code = os.environ.get("FIXED_VERSION_CODE", "")
           if version.startswith(("v", "V")):
               version = version[1:]
           if version:
@@ -159,10 +168,17 @@ jobs:
                   sys.exit(f"Invalid app_version input: {version!r}; expected e.g. 2.2.1")
               tag = f"v{version}"
               asset = f"ST-Ctrl-{tag}-arm64.apk"
+          if not version_code and version == os.environ.get("FIXED_APP_VERSION", ""):
+              version_code = os.environ.get("FIXED_VERSION_CODE", "")
+          if version_code:
+              if not version:
+                  sys.exit("version_code requires app_version")
+              if not re.fullmatch(r"[1-9]\d*", version_code):
+                  sys.exit(f"Invalid version_code input: {version_code!r}; expected a positive integer")
 
-          print(f"resolved upstream tag={source_tag} asset={asset} release tag={tag} app version={version or '(upstream)'}")
+          print(f"resolved upstream tag={source_tag} asset={asset} release tag={tag} app version={version or '(upstream)'} version_code={version_code or '(auto)'}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"tag={tag}\nsource_tag={source_tag}\napp_version={version}\nasset={asset}\n")
+              out.write(f"tag={tag}\nsource_tag={source_tag}\napp_version={version}\nversion_code={version_code}\nasset={asset}\n")
           PY
 
       # A release that already has the APK means this version is done.  Checking
@@ -216,9 +232,14 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           set -euo pipefail
-          python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION"
+          if [ -n "$APP_VERSION_CODE" ]; then
+            python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION" --version-code "$APP_VERSION_CODE"
+          else
+            python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION"
+          fi
           git -C upstream-src --no-pager diff --stat
 
       # 让 APK 自带的核心 = 本仓库最新 st-* 核心。除了「全新安装就是新版」之外，
@@ -427,6 +448,7 @@ jobs:
           NOTES=$(cat <<EOF
           ${RELEASE_BASIS}
 
+          - 修复：核心版本显示与更新检查读取实际安装的核心版本（如手动更新到 1.20.1.1 后不再显示为 1.20.1），版本号与 versionCode 显式递增。
           - 自签名构建：手机上如果装的是作者原版 APK，签名不同，需先卸载（请先备份数据）；之后可直接覆盖安装本仓库发布的版本。
           - App 与核心的更新检查都已指向 Zrsonist124/stc；核心包在 Releases 的 st-* 标签下。
           - 构建时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)
