@@ -25,12 +25,12 @@ on:
       app_version:
         description: "Fixed release version. Sets versionName; versionCode uses version_code when given, otherwise increments the source versionCode. Publishes under v<app_version>. Leave empty to use the upstream version."
         required: false
-        default: "2.2.2"
+        default: "2.2.3"
         type: string
       version_code:
         description: "Explicit positive integer versionCode. Must exceed the versionCode of any installed build. Leave empty to auto-increment (or use the fixed value for the fixed release version)."
         required: false
-        default: "12"
+        default: "13"
         type: string
       force:
         description: "Rebuild even when the tag already has an APK. Replaces the existing asset."
@@ -53,12 +53,12 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: wancDDY/ST-Ctrl
-      # The next scheduled run publishes the fixed 2.2.2 from upstream 2.2.0.
+      # The next scheduled run publishes the fixed 2.2.3 from upstream 2.2.0.
       # This only applies while 2.2.0 is the latest upstream tag, so later
       # upstream releases still build under their own version.
       FIXED_SOURCE_TAG: v2.2.0
-      FIXED_APP_VERSION: 2.2.2
-      FIXED_VERSION_CODE: "12"
+      FIXED_APP_VERSION: 2.2.3
+      FIXED_VERSION_CODE: "13"
 
     steps:
       - name: Checkout this repository
@@ -448,7 +448,7 @@ jobs:
           NOTES=$(cat <<EOF
           ${RELEASE_BASIS}
 
-          - 修复：核心版本显示与更新检查读取实际安装的核心版本（如手动更新到 1.20.1.1 后不再显示为 1.20.1），版本号与 versionCode 显式递增。
+          - 修复：设置页、首页和服务器状态页的核心版本显示，以及更新检查与备份元数据，全部读取实际安装的核心版本记录（如手动更新到 1.20.1.1 后不再显示为 1.20.1）；版本号与 versionCode 显式递增。
           - 自签名构建：手机上如果装的是作者原版 APK，签名不同，需先卸载（请先备份数据）；之后可直接覆盖安装本仓库发布的版本。
           - App 与核心的更新检查都已指向 Zrsonist124/stc；核心包在 Releases 的 st-* 标签下。
           - 构建时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)

@@ -206,6 +206,9 @@ VERSION_SCREEN_REPLACEMENT = (
 
 APP_UPDATE_CHECKER_REL = "tavern-app/app/src/main/java/com/tavern/app/update/AppUpdateChecker.kt"
 VERSION_SCREEN_REL = "tavern-app/app/src/main/java/com/tavern/app/console/pages/VersionScreen.kt"
+HOME_TAB_REL = "tavern-app/app/src/main/java/com/tavern/app/console/ConsoleHomeTab.kt"
+CONSOLE_VIEW_MODEL_REL = "tavern-app/app/src/main/java/com/tavern/app/console/ConsoleViewModel.kt"
+SERVER_STATUS_REL = "tavern-app/app/src/main/java/com/tavern/app/console/pages/ServerStatusScreen.kt"
 
 
 # --- restored core update / rollback support (v2.2+ sources) ---
@@ -1234,6 +1237,47 @@ ASSET_REPLACEMENT = (
     "        if (VersionComparator.isNewer(bundledVersion, extractedVersion)) return true\n"
 )
 
+HOME_VERSION_ANCHOR = (
+    "        coreVersion = withContext(Dispatchers.IO) {\n"
+    "            JsonUtil.readVersion(\n"
+    "                File(AssetExtractor.getCoreDir(context), \"package.json\"),\n"
+    "                \"\",\n"
+    "            )\n"
+    "        }\n"
+)
+HOME_VERSION_REPLACEMENT = (
+    "        // [stc-patch:core-updates] read the installed core version, including manual updates\n"
+    "        coreVersion = withContext(Dispatchers.IO) {\n"
+    "            com.tavern.app.update.CoreVersionReader.readInstalled(context)\n"
+    "        }\n"
+)
+
+SERVER_STATUS_VERSION_ANCHOR = (
+    "        coreVersion = withContext(Dispatchers.IO) {\n"
+    "            runCatching {\n"
+    "                JsonUtil.readVersion(File(AssetExtractor.getCoreDir(context), \"package.json\"), \"\")\n"
+    "            }.getOrDefault(\"\")\n"
+    "        }\n"
+)
+SERVER_STATUS_VERSION_REPLACEMENT = (
+    "        // [stc-patch:core-updates] read the installed core version, including manual updates\n"
+    "        coreVersion = withContext(Dispatchers.IO) {\n"
+    "            com.tavern.app.update.CoreVersionReader.readInstalled(context)\n"
+    "        }\n"
+)
+
+VIEW_MODEL_VERSION_ANCHOR = (
+    "                    withContext(Dispatchers.IO) {\n"
+    "                        JsonUtil.readVersion(java.io.File(coreDir, \"package.json\"), \"\")\n"
+    "                    }.ifBlank { coreVersion }\n"
+)
+VIEW_MODEL_VERSION_REPLACEMENT = (
+    "                    withContext(Dispatchers.IO) {\n"
+    "                        // [stc-patch:core-updates] backup metadata uses the installed core version\n"
+    "                        com.tavern.app.update.CoreVersionReader.readInstalled(ctx)\n"
+    "                    }.ifBlank { coreVersion }\n"
+)
+
 
 def _replace_anchor(text: str, anchor: str, replacement: str) -> tuple[str, bool]:
     if anchor in text:
@@ -1325,6 +1369,35 @@ def patch_core_update_features(root: Path, errors: list[str]) -> None:
             else:
                 extractor.write_bytes(text.encode("utf-8"))
                 print("AssetExtractor.kt: manual core updates now win over the bundled version")
+
+    version_read_targets = (
+        ("ConsoleHomeTab.kt", HOME_TAB_REL, HOME_VERSION_ANCHOR, HOME_VERSION_REPLACEMENT,
+         "CoreVersionReader.readInstalled(context)"),
+        ("ServerStatusScreen.kt", SERVER_STATUS_REL, SERVER_STATUS_VERSION_ANCHOR,
+         SERVER_STATUS_VERSION_REPLACEMENT, "CoreVersionReader.readInstalled(context)"),
+        ("ConsoleViewModel.kt", CONSOLE_VIEW_MODEL_REL, VIEW_MODEL_VERSION_ANCHOR,
+         VIEW_MODEL_VERSION_REPLACEMENT, "CoreVersionReader.readInstalled(ctx)"),
+    )
+    for label, rel, anchor, replacement, marker in version_read_targets:
+        path = root / rel
+        if not path.is_file():
+            errors.append(f"{label}: missing file {path}")
+            continue
+        text = path.read_bytes().decode("utf-8")
+        if marker in text:
+            print(f"{label}: installed core version read already in place")
+            continue
+        text, ok = _replace_anchor(text, anchor, replacement)
+        if not ok:
+            errors.append(
+                f"{label}: installed core version anchor does not match; refusing to guess"
+            )
+            continue
+        path.write_bytes(text.encode("utf-8"))
+        if marker not in text:
+            errors.append(f"{label}: expected marker missing after patching: {marker}")
+        else:
+            print(f"{label}: installed core version read updated (core_version.txt)")
 
 
 def patch_app_version(root: Path, errors: list[str], version: str, version_code: str = "") -> None:
