@@ -20,23 +20,18 @@ on:
       tag:
         description: "Upstream app tag to rebuild (e.g. v2.1.0). Leave empty for the latest release."
         required: false
-        default: ""
+        default: "v2.2.0"
         type: string
       app_version:
-        description: "Optional release version override (e.g. 2.2.4). Leave empty to calculate automatically from the latest published version and the upstream tag. versionCode is taken automatically from .github/app-version-code.txt + 1."
+        description: "Fixed release version. Sets versionName; versionCode uses version_code when given, otherwise increments the source versionCode. Publishes under v<app_version>. Leave empty to use the upstream version."
         required: false
-        default: ""
+        default: "2.2.4"
         type: string
       version_code:
-        description: "Optional explicit versionCode. Must be greater than the last recorded versionCode in .github/app-version-code.txt. Leave empty to auto-increment."
+        description: "Explicit positive integer versionCode. Must exceed the versionCode of any installed build. Leave empty to auto-increment (or use the fixed value for the fixed release version)."
         required: false
-        default: ""
+        default: "14"
         type: string
-      bump:
-        description: "Manual runs only: use the next version automatically (next patch of the latest published version, or a newer upstream version) and release it."
-        required: false
-        default: false
-        type: boolean
       force:
         description: "Rebuild even when the tag already has an APK. Replaces the existing asset."
         required: false
@@ -58,20 +53,16 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: wancDDY/ST-Ctrl
-      # 版本号（versionName）与 versionCode 全自动，不需要手动改任何版本号：
-      # - push 改动 scripts/patch_app_source.py 时，自动发下一个补丁版本（如 2.2.3 -> 2.2.4）；
-      #   只改 workflow 不会触发新版本，若当前最新版本已发布则自动跳过。
-      # - schedule / 手动默认运行：上游有更高版本时自动跟进，否则保持最新已发布版本并跳过。
-      # - workflow_dispatch 勾选 bump 时，自动发下一个补丁版本（或更新的上游版本）。
-      # - versionCode 自动读取 .github/app-version-code.txt 加 1，并在发布前写回。
-      # - 仍可用 app_version / version_code / tag 输入或 force 做人工覆盖/重打。
+      # The next scheduled run publishes the fixed 2.2.4 from upstream 2.2.0.
+      # This only applies while 2.2.0 is the latest upstream tag, so later
+      # upstream releases still build under their own version.
+      FIXED_SOURCE_TAG: v2.2.0
+      FIXED_APP_VERSION: 2.2.4
+      FIXED_VERSION_CODE: "14"
 
     steps:
       - name: Checkout this repository
         uses: actions/checkout@v4
-        with:
-          # 读取全部历史标签，用于校验 app_version 不能比已发布版本更低。
-          fetch-depth: 0
 
       - name: Resolve latest upstream app release
         id: meta
@@ -79,22 +70,14 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_APP_VERSION: ${{ inputs.app_version }}
           INPUT_VERSION_CODE: ${{ inputs.version_code }}
-          INPUT_BUMP: ${{ inputs.bump }}
-          EVENT_BEFORE: ${{ github.event.before }}
-          EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # 并发排队时，触发本次运行的提交可能早于上一次运行写回的 versionCode；
-          # 这里强制读取远端最新 main 上的版本记录，避免两个任务算出相同 versionCode。
-          git fetch origin "$GITHUB_REF_NAME"
           python3 - <<'PY'
           import json
           import os
           import re
-          import subprocess
           import sys
           import urllib.request
-          from pathlib import Path
 
           UPSTREAM = "wancDDY/ST-Ctrl"
           API = f"https://api.github.com/repos/{UPSTREAM}/releases?per_page=30"
@@ -143,122 +126,7 @@ jobs:
                           return tag, name
               return None
 
-          REPO = os.environ.get("GITHUB_REPOSITORY", "")
-          OWN_API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
-          VERSION_CODE_FILE = ".github/app-version-code.txt"
-
-          def parse_version(text):
-              normalized = text.strip().lstrip("vV")
-              if not re.fullmatch(r"\d+(?:\.\d+){1,3}", normalized):
-                  return None
-              return [int(part) for part in normalized.split(".")]
-
-          def version_cmp(left, right):
-              a = parse_version(left)
-              b = parse_version(right)
-              size = max(len(a), len(b))
-              a += [0] * (size - len(a))
-              b += [0] * (size - len(b))
-              return (a > b) - (a < b)
-
-          def highest_version(versions):
-              if not versions:
-                  return None
-              latest = versions[0]
-              for candidate in versions[1:]:
-                  if version_cmp(candidate, latest) > 0:
-                      latest = candidate
-              return latest
-
-          def next_patch_version(version):
-              parts = parse_version(version)
-              if parts is None:
-                  raise ValueError(f"not a numeric version: {version!r}")
-              parts[-1] += 1
-              return ".".join(str(part) for part in parts)
-
-          PATCH_SCRIPT = "scripts/patch_app_source.py"
-
-          def patch_script_changed():
-              if os.environ.get("GITHUB_EVENT_NAME", "") != "push":
-                  return False
-              before = os.environ.get("EVENT_BEFORE", "").strip()
-              sha = os.environ.get("EVENT_SHA", "").strip()
-              try:
-                  if before and set(before) != {"0"}:
-                      changed = subprocess.run(
-                          ["git", "diff", "--name-only", before, sha],
-                          capture_output=True, text=True, check=True
-                      ).stdout.splitlines()
-                  else:
-                      changed = subprocess.run(
-                          ["git", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", sha],
-                          capture_output=True, text=True, check=True
-                      ).stdout.splitlines()
-              except Exception as exc:
-                  try:
-                      changed = subprocess.run(
-                          ["git", "show", "--name-only", "--pretty=format:", sha],
-                          capture_output=True, text=True, check=True
-                      ).stdout.splitlines()
-                  except Exception as exc2:
-                      print(f"::warning::Unable to inspect changed files ({exc}; {exc2}); treating patch script as unchanged")
-                      return False
-              return PATCH_SCRIPT in [item.strip() for item in changed]
-
-          def read_last_version_code():
-              try:
-                  raw = subprocess.run(
-                      ["git", "show", f"FETCH_HEAD:{VERSION_CODE_FILE}"],
-                      capture_output=True, text=True, check=True
-                  ).stdout.strip()
-              except Exception:
-                  try:
-                      raw = Path(VERSION_CODE_FILE).read_text(encoding="utf-8").strip()
-                  except Exception as exc:
-                      sys.exit(
-                          f"Missing or invalid {VERSION_CODE_FILE} ({exc}); "
-                          "create it with the last published versionCode (e.g. 13)."
-                      )
-              try:
-                  value = int(raw)
-              except Exception as exc:
-                  sys.exit(
-                      f"Missing or invalid {VERSION_CODE_FILE} ({exc}); "
-                      "create it with the last published versionCode (e.g. 13)."
-                  )
-              if value <= 0:
-                  sys.exit(f"Invalid versionCode in {VERSION_CODE_FILE}: {value}")
-              return value
-
-          def published_app_versions():
-              versions = []
-              if REPO:
-                  try:
-                      releases = json.loads(fetch(OWN_API, "application/vnd.github+json"))
-                      for release in releases:
-                          if release.get("draft") or release.get("prerelease"):
-                              continue
-                          release_tag = (release.get("tag_name") or "").strip()
-                          if parse_version(release_tag) is not None:
-                              versions.append(release_tag.lstrip("vV"))
-                  except Exception as exc:
-                      print(f"::warning::Unable to read published releases ({exc}); using git tags")
-              if not versions:
-                  try:
-                      tags = subprocess.run(
-                          ["git", "tag", "--list"], capture_output=True, text=True, check=True
-                      ).stdout.splitlines()
-                      for git_tag in tags:
-                          git_tag = git_tag.strip()
-                          if parse_version(git_tag) is not None:
-                              versions.append(git_tag.lstrip("vV"))
-                  except Exception as exc:
-                      print(f"::warning::Unable to read git tags ({exc})")
-              return versions
-
-          explicit_tag = os.environ.get("INPUT_TAG", "").strip()
-          tag = explicit_tag
+          tag = os.environ.get("INPUT_TAG", "").strip()
           if tag:
               if not valid_tag(tag):
                   sys.exit(f"Invalid tag input: {tag!r}")
@@ -282,76 +150,33 @@ jobs:
               sys.exit(f"Upstream returned an invalid tag: {tag!r}")
 
           source_tag = tag
-          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-          input_version = os.environ.get("INPUT_APP_VERSION", "").strip()
-          version_code_input = os.environ.get("INPUT_VERSION_CODE", "").strip()
-          bump_input = os.environ.get("INPUT_BUMP", "").strip().lower() == "true"
-          upstream_version = tag.lstrip("vV")
-          upstream_numeric = re.fullmatch(r"\d+(?:\.\d+){1,3}", upstream_version) is not None
+          version = os.environ.get("INPUT_APP_VERSION", "").strip()
+          version_code = os.environ.get("INPUT_VERSION_CODE", "").strip()
+          requested_tag = os.environ.get("INPUT_TAG", "").strip()
+          if (
+              not version
+              and not requested_tag
+              and os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "push")
+              and source_tag == os.environ.get("FIXED_SOURCE_TAG")
+          ):
+              version = os.environ.get("FIXED_APP_VERSION", "")
+              version_code = os.environ.get("FIXED_VERSION_CODE", "")
+          if version.startswith(("v", "V")):
+              version = version[1:]
+          if version:
+              if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
+                  sys.exit(f"Invalid app_version input: {version!r}; expected e.g. 2.2.1")
+              tag = f"v{version}"
+              asset = f"ST-Ctrl-{tag}-arm64.apk"
+          if not version_code and version == os.environ.get("FIXED_APP_VERSION", ""):
+              version_code = os.environ.get("FIXED_VERSION_CODE", "")
+          if version_code:
+              if not version:
+                  sys.exit("version_code requires app_version")
+              if not re.fullmatch(r"[1-9]\d*", version_code):
+                  sys.exit(f"Invalid version_code input: {version_code!r}; expected a positive integer")
 
-          published = published_app_versions()
-          latest_published = highest_version(published)
-          auto_bump = bump_input or patch_script_changed()
-
-          if input_version:
-              version = input_version.lstrip("vV")
-          elif auto_bump:
-              # 自动发下一版：有新上游版本时直接跟进上游版本号；
-              # 否则在最新已发布版本上把补丁号 +1（如 2.2.3 -> 2.2.4）。
-              if latest_published and (not upstream_numeric or version_cmp(latest_published, upstream_version) >= 0):
-                  version = next_patch_version(latest_published)
-              elif upstream_numeric:
-                  version = upstream_version
-              else:
-                  sys.exit("No published app version and upstream tag is not numeric; set app_version explicitly")
-          elif explicit_tag:
-              # 手动重打指定上游 tag：版本号不低于最新已发布版本。
-              if not latest_published:
-                  if not upstream_numeric:
-                      sys.exit("No published app version and upstream tag is not numeric; set app_version explicitly")
-                  version = upstream_version
-              elif not upstream_numeric or version_cmp(latest_published, upstream_version) >= 0:
-                  version = latest_published
-              else:
-                  version = upstream_version
-          else:
-              # 定时任务/默认手动运行：只跟进更新的上游版本，否则保持最新已发布版本
-              # （后续 gate 发现该版本已发布时会自动跳过，不会重复发版）。
-              if not upstream_numeric:
-                  sys.exit(f"Upstream tag {tag!r} is not a plain numeric version; set app_version explicitly or enable bump")
-              if latest_published and version_cmp(latest_published, upstream_version) > 0:
-                  version = latest_published
-              else:
-                  version = upstream_version
-          if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
-              sys.exit(f"Invalid app version: {version!r}; expected e.g. 2.2.4")
-          tag = f"v{version}"
-          asset = f"ST-Ctrl-{tag}-arm64.apk"
-
-          last_code = read_last_version_code()
-          if version_code_input:
-              if not re.fullmatch(r"[1-9]\d*", version_code_input):
-                  sys.exit(f"Invalid version_code input: {version_code_input!r}; expected a positive integer")
-              version_code = int(version_code_input)
-          else:
-              version_code = last_code + 1
-          if version_code <= last_code:
-              sys.exit(
-                  f"versionCode {version_code} must be greater than the last recorded versionCode "
-                  f"{last_code} in {VERSION_CODE_FILE}"
-              )
-
-          if latest_published:
-              relation = version_cmp(version, latest_published)
-              if relation < 0:
-                  sys.exit(
-                      f"app_version {version} is older than the latest published version {latest_published}; "
-                      "refusing to publish a downgrade"
-                  )
-              if relation == 0:
-                  print(f"app_version {version} equals the latest published version; rebuild/skip gate will decide")
-
-          print(f"resolved upstream tag={source_tag} asset={asset} release tag={tag} app version={version} version_code={version_code} (last recorded={last_code}, latest published={latest_published}, auto_bump={auto_bump})")
+          print(f"resolved upstream tag={source_tag} asset={asset} release tag={tag} app version={version or '(upstream)'} version_code={version_code or '(auto)'}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"tag={tag}\nsource_tag={source_tag}\napp_version={version}\nversion_code={version_code}\nasset={asset}\n")
           PY
@@ -410,7 +235,11 @@ jobs:
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           set -euo pipefail
-          python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION" --version-code "$APP_VERSION_CODE"
+          if [ -n "$APP_VERSION_CODE" ]; then
+            python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION" --version-code "$APP_VERSION_CODE"
+          else
+            python3 scripts/patch_app_source.py upstream-src --app-version "$APP_VERSION"
+          fi
           git -C upstream-src --no-pager diff --stat
 
       # 让 APK 自带的核心 = 本仓库最新 st-* 核心。除了「全新安装就是新版」之外，
@@ -601,30 +430,6 @@ jobs:
           print(f"bundled core ok: {len(names)} entries")
           PY
           echo "artifact=${OUT}" >> "$GITHUB_OUTPUT"
-
-      # Android 只允许用「更大」的 versionCode 覆盖安装。构建成功、发布前先写回本次要用的
-      # versionCode；即使随后发布失败，下次也只会跳到更大的号，不会重复使用旧号。
-      - name: Reserve and record versionCode
-        if: steps.gate.outputs.skip != 'true'
-        env:
-          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-        run: |
-          set -euo pipefail
-          CODE_FILE=".github/app-version-code.txt"
-          # 同步到最新 main，避免构建期间有人改仓库导致推送被拒。
-          git fetch origin "$GITHUB_REF_NAME"
-          git checkout -B "$GITHUB_REF_NAME" FETCH_HEAD
-          CURRENT=$(tr -d '[:space:]' < "$CODE_FILE")
-          if [ "$VERSION_CODE" -le "$CURRENT" ]; then
-            echo "::error::versionCode ${VERSION_CODE} is not newer than recorded ${CURRENT}; rerun the workflow to reserve a fresh versionCode."
-            exit 1
-          fi
-          printf '%s\n' "$VERSION_CODE" > "$CODE_FILE"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$CODE_FILE"
-          git commit -m "chore: record app versionCode ${VERSION_CODE}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Publish release
         if: steps.gate.outputs.skip != 'true'

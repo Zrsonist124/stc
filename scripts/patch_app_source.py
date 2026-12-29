@@ -1288,6 +1288,60 @@ def _replace_anchor(text: str, anchor: str, replacement: str) -> tuple[str, bool
     return text, False
 
 
+EXTENSIONS_SCREEN_REL = "tavern-app/app/src/main/java/com/tavern/app/console/pages/ExtensionsScreen.kt"
+GITLAB_TAG_ANCHOR = (
+    '    val releases = JSONArray(body)\n'
+    '    if (releases.length() == 0) return null\n'
+    '    return releases.getJSONObject(0).optString("tag_name", "").ifBlank { null }\n'
+    '}\n'
+)
+GITLAB_TAG_REPLACEMENT = (
+    '    val releases = JSONArray(body)\n'
+    '    val releaseTag = if (releases.length() > 0) {\n'
+    '        releases.getJSONObject(0).optString("tag_name", "")\n'
+    '    } else {\n'
+    '        ""\n'
+    '    }\n'
+    '    if (releaseTag.isNotBlank()) return releaseTag\n'
+    '    // Projects without Releases (often mirrors) still carry the version in manifest.json.\n'
+    '    val base = "https://$host/api/v4/projects/$project"\n'
+    '    val branch = fetchDefaultBranch(base) ?: return null\n'
+    '    val manifestUrl = "https://$host/$path/-/raw/${encodedBranch(branch)}/manifest.json"\n'
+    '    val manifestConn = URL(manifestUrl).openConnection() as HttpURLConnection\n'
+    '    manifestConn.setRequestProperty("User-Agent", "TavernApp")\n'
+    '    manifestConn.connectTimeout = 10_000\n'
+    '    manifestConn.readTimeout = 10_000\n'
+    '    val manifestBody = manifestConn.inputStream.bufferedReader().use { it.readText() }\n'
+    '    manifestConn.disconnect()\n'
+    '    return JSONObject(manifestBody).optString("version", "").ifBlank { null }\n'
+    '}\n'
+)
+
+
+def patch_gitlab_extension_version(root: Path, errors: list[str]) -> None:
+    """Read the manifest version when a GitLab repository has no Releases."""
+    screen = root / EXTENSIONS_SCREEN_REL
+    if not screen.is_file():
+        print("GitLab extension version fallback: not applicable (no ExtensionsScreen.kt)")
+        return
+    text = screen.read_bytes().decode("utf-8")
+    marker = 'fetchDefaultBranch(base)'
+    if marker in text:
+        print("ExtensionsScreen.kt: GitLab manifest version fallback already present")
+        return
+    patched, ok = _replace_anchor(text, GITLAB_TAG_ANCHOR, GITLAB_TAG_REPLACEMENT)
+    if not ok:
+        errors.append(
+            "ExtensionsScreen.kt: GitLab release lookup anchor does not match; refusing to guess"
+        )
+        return
+    if marker not in patched:
+        errors.append("ExtensionsScreen.kt: GitLab manifest version fallback missing after patching")
+        return
+    screen.write_bytes(patched.encode("utf-8"))
+    print("ExtensionsScreen.kt: GitLab extension checks fall back to manifest version")
+
+
 def patch_core_update_features(root: Path, errors: list[str]) -> None:
     """Restore core check/update/rollback and App rollback on v2.2+ sources."""
     feed = root / UPDATE_DIR / "ReleaseFeedClient.kt"
@@ -1483,6 +1537,7 @@ def main(argv: list[str]) -> int:
     patch_gradle_packaging(app_root, errors)
     patch_rate_limit_fallback(root, errors)
     patch_core_update_features(root, errors)
+    patch_gitlab_extension_version(root, errors)
     patch_app_version(root, errors, app_version, app_version_code)
     if errors:
         print("", file=sys.stderr)

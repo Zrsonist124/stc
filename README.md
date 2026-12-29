@@ -44,16 +44,17 @@ scripts/
 ## 触发与升级方式
 
 - **手动**：Actions → 选 workflow → Run workflow。`build-core` 可以填 `version`（如 `1.19.1`）指定版本，留空则取 SillyTavern 最新正式版。
-- **App 修复版（v2.2.1）**：`build-app` 的手动运行参数已经默认填好 `tag=v2.2.0`、
-  `app_version=2.2.1`。在 Actions 里打开 `build-app` → Run workflow，保持默认值并运行即可
+- **App 修复版（v2.2.4）**：`build-app` 的手动运行参数已经默认填好 `tag=v2.2.0`、
+  `app_version=2.2.4`、`version_code=14`。在 Actions 里打开 `build-app` → Run workflow，保持默认值并运行即可
   （不需要先手动上传 APK，也不需要勾选 `force`）。工作流会从上游 `v2.2.0` 源码构建，
-  将 APK 的 `versionName` 改为 `2.2.1`、`versionCode` 加 1，并发布为 `v2.2.1`
-  （资产 `ST-Ctrl-v2.2.1-arm64.apk`）。不填 `app_version` 时保持原来的行为：版本号和上游一致。
+  将 APK 的 `versionName` 改为 `2.2.4`、`versionCode` 设为 14，并发布为 `v2.2.4`
+  （资产 `ST-Ctrl-v2.2.4-arm64.apk`）。v2.2.4 修复了原生「插件」页对没有 Release 的 GitLab 仓库一直提示「未找到发布版本」的问题。
+  不填 `app_version` 时保持原来的行为：版本号和上游一致。
   这个发布仍使用已配置的签名密钥，手机上的旧 App 可以直接覆盖升级，也会被「检查 App 更新」发现。
 - **核心补丁版**：如果要修复已发布的核心，让 App 把补丁识别为新版本，可填四段版本号并另填
-  `source_version` 指定要打补丁的上游源码。例如 `version=1.20.1.1`、`source_version=1.20.1`，
-  会以 SillyTavern 1.20.1 源码和仓库当前运行时/补丁构建并发布 `st-1.20.1.1`。正常构建留空
-  `source_version` 即可。
+  `source_version` 指定要打补丁的上游源码。例如 `version=1.20.1.2`、`source_version=1.20.1`，
+  会以 SillyTavern 1.20.1 源码和仓库当前运行时/补丁构建并发布 `st-1.20.1.2`。正常构建留空
+  `source_version` 即可。1.20.1.2 修复了内置 Git 更新 GitLab 扩展时的 422 错误（clone 地址自动补 `.git`）。
 - **自动**：
   - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
   - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。

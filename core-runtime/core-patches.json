@@ -149,6 +149,16 @@
       "path": "src/endpoints/extensions.js",
       "old": "        const basePath = global ? PUBLIC_DIRECTORIES.globalExtensions : request.user.directories.extensions;\n        const extensionPath = path.join(basePath, extensionNameSanitized);\n\n        if (!fs.existsSync(extensionPath)) {\n            return response.status(404).send(`Directory does not exist at ${extensionPath}`);\n        }\n\n        const git = openRepository(extensionPath);\n        let currentCommitHash;\n",
       "new": "        const basePath = global ? PUBLIC_DIRECTORIES.globalExtensions : request.user.directories.extensions;\n        const extensionPath = path.join(basePath, extensionNameSanitized);\n\n        if (!fs.existsSync(extensionPath)) {\n            return response.status(404).send(`Directory does not exist at ${extensionPath}`);\n        }\n\n        const client = createGitClient({ backend: gitBackend, config: getGitRemoteConfig() });\n        if (client.backend === GIT_BACKENDS.BUILTIN) {\n            return response.send(await getBuiltinExtensionVersion(extensionPath, client));\n        }\n\n        const git = openRepository(extensionPath);\n        let currentCommitHash;\n"
+    },
+    {
+      "path": "src/git/client.js",
+      "old": "/**\n * @implements {GitClient}\n */\nclass IsomorphicGitClient {\n    constructor() {\n        this.backend = GIT_BACKENDS.BUILTIN;\n    }",
+      "new": "/**\n * GitLab rejects HTTP clone requests whose project path lacks the `.git` suffix,\n * while extension repository page URLs normally omit it.\n * @param {string} url\n * @returns {string}\n */\nexport function normalizeGitCloneUrl(url) {\n    let parsed;\n    try {\n        parsed = new URL(url);\n    } catch {\n        return url;\n    }\n    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {\n        return url;\n    }\n    const pathname = parsed.pathname.replace(/\\/+$/, '');\n    if (!pathname || pathname.toLowerCase().endsWith('.git')) {\n        return url;\n    }\n    parsed.pathname = `${pathname}.git`;\n    parsed.search = '';\n    parsed.hash = '';\n    return parsed.toString();\n}\n\n/**\n * @implements {GitClient}\n */\nclass IsomorphicGitClient {\n    constructor() {\n        this.backend = GIT_BACKENDS.BUILTIN;\n    }"
+    },
+    {
+      "path": "src/git/client.js",
+      "old": "        await git.clone({\n            fs,\n            http,\n            dir: localPath,\n            url,\n            depth,",
+      "new": "        await git.clone({\n            fs,\n            http,\n            dir: localPath,\n            url: normalizeGitCloneUrl(url),\n            depth,"
     }
   ]
 }
