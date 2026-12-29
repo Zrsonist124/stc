@@ -1288,7 +1288,8 @@ def _replace_anchor(text: str, anchor: str, replacement: str) -> tuple[str, bool
     return text, False
 
 
-EXTENSIONS_SCREEN_REL = "tavern-app/app/src/main/java/com/tavern/app/console/pages/ExtensionsScreen.kt"
+EXTENSIONS_PAGES_REL = "tavern-app/app/src/main/java/com/tavern/app/console/pages"
+GITLAB_TAG_SOURCE_FILES = ("ExtensionsSources.kt", "ExtensionsScreen.kt")
 GITLAB_TAG_ANCHOR = (
     '    val releases = JSONArray(body)\n'
     '    if (releases.length() == 0) return null\n'
@@ -1320,26 +1321,40 @@ GITLAB_TAG_REPLACEMENT = (
 
 def patch_gitlab_extension_version(root: Path, errors: list[str]) -> None:
     """Read the manifest version when a GitLab repository has no Releases."""
-    screen = root / EXTENSIONS_SCREEN_REL
-    if not screen.is_file():
-        print("GitLab extension version fallback: not applicable (no ExtensionsScreen.kt)")
+    pages = root / EXTENSIONS_PAGES_REL
+    candidates: list[tuple[str, Path, str]] = []
+    for name in GITLAB_TAG_SOURCE_FILES:
+        path = pages / name
+        if not path.is_file():
+            continue
+        text = path.read_bytes().decode("utf-8")
+        if "fun fetchGitLabTag(" in text:
+            candidates.append((name, path, text))
+    if not candidates:
+        if not pages.is_dir() or not any((pages / name).is_file() for name in GITLAB_TAG_SOURCE_FILES):
+            print("GitLab extension version fallback: not applicable (no extension pages source)")
+        else:
+            errors.append(
+                "GitLab extension version fallback: fetchGitLabTag not found in "
+                "ExtensionsSources.kt or ExtensionsScreen.kt; refusing to guess"
+            )
         return
-    text = screen.read_bytes().decode("utf-8")
     marker = 'fetchDefaultBranch(base)'
-    if marker in text:
-        print("ExtensionsScreen.kt: GitLab manifest version fallback already present")
-        return
-    patched, ok = _replace_anchor(text, GITLAB_TAG_ANCHOR, GITLAB_TAG_REPLACEMENT)
-    if not ok:
-        errors.append(
-            "ExtensionsScreen.kt: GitLab release lookup anchor does not match; refusing to guess"
-        )
-        return
-    if marker not in patched:
-        errors.append("ExtensionsScreen.kt: GitLab manifest version fallback missing after patching")
-        return
-    screen.write_bytes(patched.encode("utf-8"))
-    print("ExtensionsScreen.kt: GitLab extension checks fall back to manifest version")
+    for name, path, text in candidates:
+        if marker in text:
+            print(f"{name}: GitLab manifest version fallback already present")
+            continue
+        patched, ok = _replace_anchor(text, GITLAB_TAG_ANCHOR, GITLAB_TAG_REPLACEMENT)
+        if not ok:
+            errors.append(
+                f"{name}: GitLab release lookup anchor does not match; refusing to guess"
+            )
+            continue
+        if marker not in patched:
+            errors.append(f"{name}: GitLab manifest version fallback missing after patching")
+            continue
+        path.write_bytes(patched.encode("utf-8"))
+        print(f"{name}: GitLab extension checks fall back to manifest version")
 
 
 def patch_core_update_features(root: Path, errors: list[str]) -> None:
