@@ -52,9 +52,11 @@ scripts/
   不填 `app_version` 时保持原来的行为：版本号和上游一致。
   这个发布仍使用已配置的签名密钥，手机上的旧 App 可以直接覆盖升级，也会被「检查 App 更新」发现。
 - **核心补丁版**：如果要修复已发布的核心，让 App 把补丁识别为新版本，可填四段版本号并另填
-  `source_version` 指定要打补丁的上游源码。例如 `version=1.20.1.2`、`source_version=1.20.1`，
-  会以 SillyTavern 1.20.1 源码和仓库当前运行时/补丁构建并发布 `st-1.20.1.2`。正常构建留空
+  `source_version` 指定要打补丁的上游源码。例如 `version=1.20.2.1`、`source_version=1.20.2`，
+  会以 SillyTavern 1.20.2 源码和仓库当前运行时/补丁构建并发布 `st-1.20.2.1`。正常构建留空
   `source_version` 即可。1.20.1.2 修复了内置 Git 更新 GitLab 扩展时的 422 错误（clone 地址自动补 `.git`）。
+  1.20.2.1 修复了酒馆使用中偶发「聊天无法保存」「Token 计数时发生错误」、刷新页面后才恢复的问题：
+  内嵌网页刷新核心会话后，前端会自动重新获取 CSRF token 并重试被拒绝的请求。
 - **自动**：
   - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
   - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。
@@ -90,8 +92,8 @@ release 标题，例如 `ST Ctrl v2.2.0`；结果版本字符串变成无法正�
 # 核心：只构建不发布
 python scripts/build_core.py --version 1.19.1 --dry-run --out-dir dist
 
-# 在已发布的 1.20.1 上打补丁，发布供 App 识别的 1.20.1.1 更新
-python scripts/build_core.py --version 1.20.1.1 --source-version 1.20.1 --dry-run --out-dir dist
+# 在已发布的 1.20.2 上打补丁，发布供 App 识别的 1.20.2.1 更新
+python scripts/build_core.py --version 1.20.2.1 --source-version 1.20.2 --dry-run --out-dir dist
 
 # App 源码补丁：在 clone 下来的上游源码根目录执行
 python scripts/patch_app_source.py path\to\upstream-src
