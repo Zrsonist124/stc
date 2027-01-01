@@ -164,6 +164,16 @@
       "path": "src/git/client.js",
       "old": "        await git.clone({\n            fs,\n            http,\n            dir: localPath,\n            url,\n            depth,",
       "new": "        await git.clone({\n            fs,\n            http,\n            dir: localPath,\n            url: normalizeGitCloneUrl(url),\n            depth,"
+    },
+    {
+      "path": "public/script.js",
+      "old": "            const sw = new Stopwatch(1000 / power_user.streaming_fps);",
+      "new": "            // STC mobile performance: every streaming tick re-formats and re-renders\n            // the whole message, which is the heaviest main-thread work on phones.\n            // Cap the repaint rate on Android WebView; lower user values still win\n            // and desktop behaviour is unchanged.\n            const stcIsAndroidWebView = /Android/i.test(navigator.userAgent || '');\n            const stcRequestedFps = Math.max(1, Number(power_user.streaming_fps) || 30);\n            const stcStreamingFps = stcIsAndroidWebView ? Math.min(stcRequestedFps, 15) : stcRequestedFps;\n            const sw = new Stopwatch(1000 / stcStreamingFps);"
+    },
+    {
+      "path": "public/style.css",
+      "old": ".additional_parameters_summary {\n    margin: 5px 0;\n    padding: 2px 8px;\n    border-left: 3px solid var(--golden);\n    font-size: 0.9em;\n}",
+      "new": ".additional_parameters_summary {\n    margin: 5px 0;\n    padding: 2px 8px;\n    border-left: 3px solid var(--golden);\n    font-size: 0.9em;\n}\n\n/* STC mobile performance: keep off-screen messages out of layout and paint.\n   \"auto\" remembers each message's real height after it has been measured once.\n   The newest message and messages with iframes stay fully rendered. */\n@media screen and (max-width: 1000px) {\n    #chat .mes {\n        content-visibility: auto;\n        contain-intrinsic-size: auto 240px;\n    }\n\n    #chat .mes.last_mes,\n    #chat .mes:has(iframe) {\n        content-visibility: visible;\n    }\n\n    /* Backdrop blur over the scrolling chat is expensive on mobile GPUs. */\n    body #chat,\n    body #send_form,\n    body #form_sheld,\n    body #top-bar {\n        -webkit-backdrop-filter: none !important;\n        backdrop-filter: none !important;\n    }\n}"
     }
   ]
 }
