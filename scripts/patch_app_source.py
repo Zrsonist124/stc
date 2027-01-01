@@ -1507,6 +1507,110 @@ def patch_app_version(root: Path, errors: list[str], version: str, version_code:
     print(f"app/build.gradle.kts: versionName {old_name} -> {version}, versionCode {old_code} -> {new_code}")
 
 
+MAIN_ACTIVITY_REL = "tavern-app/app/src/main/java/com/tavern/app/MainActivity.kt"
+TAVERN_KEEP_PAGE_MARKER = "stc-patch:keep-tavern-page"
+TAVERN_RESTART_ANCHOR = (
+    "                if (running && !wasRunning && webView != null) {\n"
+    "                    requestTavernReload(\"service restarted\")\n"
+    "                }\n"
+)
+TAVERN_RESTART_REPLACEMENT = (
+    "                if (running && !wasRunning && webView != null) {\n"
+    "                    // stc-patch:keep-tavern-page: a same-port restart reuses the retained\n"
+    "                    // page; only a changed port needs the page to load again.\n"
+    "                    val livePort = NodeState.port.value\n"
+    "                    if (lastLoadedPort == livePort) {\n"
+    "                        android.util.Log.i(\"STCtrlRefresh\", \"service restarted on the loaded port; keeping page\")\n"
+    "                    } else if (composeScreen.value == \"webview\" && com.tavern.app.ApplicationState.appVisible) {\n"
+    "                        android.util.Log.i(\"STCtrlRefresh\", \"reloading tavern page for changed port: $livePort\")\n"
+    "                        refreshTavern(livePort)\n"
+    "                    } else {\n"
+    "                        requestTavernReload(\"service restarted on a changed port\")\n"
+    "                    }\n"
+    "                }\n"
+)
+TAVERN_REQUEST_RELOAD_ANCHOR = (
+    "    /**\n"
+    "     * Reloads the tavern page, or defers it while that page is on screen. Reloading under\n"
+    "     * the user's finger reads as the app randomly refreshing, and the new data is only\n"
+    "     * needed the next time the page is opened anyway.\n"
+    "     */\n"
+    "    private fun requestTavernReload(reason: String) {\n"
+    "        // A reply being written lives in the page, so a reload now would take it and its streamed\n"
+    "        // text with it, leaving the reader with the old content and nothing said about the loss.\n"
+    "        // The reason is kept instead and the reload runs after the reply ends.\n"
+    "        if (com.tavern.app.console.GenerationState.busy()) {\n"
+    "            deferredTavernReload = reason\n"
+    "            android.util.Log.i(\"STCtrlRefresh\", \"reload held back by a reply in flight: $reason\")\n"
+    "            return\n"
+    "        }\n"
+    "        if (composeScreen.value == \"webview\" && com.tavern.app.ApplicationState.appVisible) {\n"
+    "            pendingTavernReload = true\n"
+    "            android.util.Log.i(\"STCtrlRefresh\", \"reload deferred until next entry: $reason\")\n"
+    "            return\n"
+    "        }\n"
+    "        android.util.Log.i(\"STCtrlRefresh\", \"reloading tavern page: $reason\")\n"
+    "        refreshTavern(NodeState.port.value)\n"
+    "    }\n"
+)
+TAVERN_REQUEST_RELOAD_REPLACEMENT = (
+    "    /**\n"
+    "     * Marks the retained tavern page for a reload on its next entry instead of loading it\n"
+    "     * in the background. The new data is only needed the next time the page is opened.\n"
+    "     */\n"
+    "    private fun requestTavernReload(reason: String) {\n"
+    "        // stc-patch:keep-tavern-page: never reload the retained page in the background.\n"
+    "        // A reply in flight is allowed to finish before the reason is recorded.\n"
+    "        if (com.tavern.app.console.GenerationState.busy()) {\n"
+    "            deferredTavernReload = reason\n"
+    "            android.util.Log.i(\"STCtrlRefresh\", \"reload held back by a reply in flight: $reason\")\n"
+    "            return\n"
+    "        }\n"
+    "        if (webView != null) {\n"
+    "            pendingTavernReload = true\n"
+    "            android.util.Log.i(\"STCtrlRefresh\", \"reload deferred until next entry: $reason\")\n"
+    "            return\n"
+    "        }\n"
+    "        android.util.Log.i(\"STCtrlRefresh\", \"reload skipped; no live page: $reason\")\n"
+    "    }\n"
+)
+
+
+def patch_tavern_refresh_behavior(root: Path, errors: list[str]) -> None:
+    """Do not reload the retained tavern WebView in the background."""
+    activity = root / MAIN_ACTIVITY_REL
+    if not activity.is_file():
+        errors.append(f"MainActivity.kt: missing file {activity}")
+        return
+    text = activity.read_bytes().decode("utf-8")
+    if TAVERN_KEEP_PAGE_MARKER in text:
+        print("MainActivity.kt: keep-tavern-page refresh policy already present")
+        return
+    text, ok = _replace_anchor(text, TAVERN_RESTART_ANCHOR, TAVERN_RESTART_REPLACEMENT)
+    if not ok:
+        errors.append(
+            "MainActivity.kt: NodeState restart reload anchor does not match; refusing to guess"
+        )
+        return
+    text, ok = _replace_anchor(text, TAVERN_REQUEST_RELOAD_ANCHOR, TAVERN_REQUEST_RELOAD_REPLACEMENT)
+    if not ok:
+        errors.append(
+            "MainActivity.kt: requestTavernReload anchor does not match; refusing to guess"
+        )
+        return
+    activity.write_bytes(text.encode("utf-8"))
+    final_text = activity.read_bytes().decode("utf-8")
+    for marker in (
+        TAVERN_KEEP_PAGE_MARKER,
+        "lastLoadedPort == livePort",
+        "reload skipped; no live page",
+    ):
+        if marker not in final_text:
+            errors.append("MainActivity.kt: expected marker missing after patching: " + marker)
+            return
+    print("MainActivity.kt: tavern page kept across same-port restarts; console changes reload on next entry")
+
+
 def main(argv: list[str]) -> int:
     import argparse
 
@@ -1553,6 +1657,7 @@ def main(argv: list[str]) -> int:
     patch_rate_limit_fallback(root, errors)
     patch_core_update_features(root, errors)
     patch_gitlab_extension_version(root, errors)
+    patch_tavern_refresh_behavior(root, errors)
     patch_app_version(root, errors, app_version, app_version_code)
     if errors:
         print("", file=sys.stderr)

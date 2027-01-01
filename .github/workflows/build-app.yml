@@ -25,12 +25,12 @@ on:
       app_version:
         description: "Fixed release version. Sets versionName; versionCode uses version_code when given, otherwise increments the source versionCode. Publishes under v<app_version>. Leave empty to use the upstream version."
         required: false
-        default: "2.2.4"
+        default: "2.2.5"
         type: string
       version_code:
         description: "Explicit positive integer versionCode. Must exceed the versionCode of any installed build. Leave empty to auto-increment (or use the fixed value for the fixed release version)."
         required: false
-        default: "14"
+        default: "15"
         type: string
       force:
         description: "Rebuild even when the tag already has an APK. Replaces the existing asset."
@@ -53,12 +53,12 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: wancDDY/ST-Ctrl
-      # The next scheduled run publishes the fixed 2.2.4 from upstream 2.2.0.
+      # The next scheduled run publishes the fixed 2.2.5 from upstream 2.2.0.
       # This only applies while 2.2.0 is the latest upstream tag, so later
       # upstream releases still build under their own version.
       FIXED_SOURCE_TAG: v2.2.0
-      FIXED_APP_VERSION: 2.2.4
-      FIXED_VERSION_CODE: "14"
+      FIXED_APP_VERSION: 2.2.5
+      FIXED_VERSION_CODE: "15"
 
     steps:
       - name: Checkout this repository

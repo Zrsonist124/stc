@@ -44,11 +44,13 @@ scripts/
 ## 触发与升级方式
 
 - **手动**：Actions → 选 workflow → Run workflow。`build-core` 可以填 `version`（如 `1.19.1`）指定版本，留空则取 SillyTavern 最新正式版。
-- **App 修复版（v2.2.4）**：`build-app` 的手动运行参数已经默认填好 `tag=v2.2.0`、
-  `app_version=2.2.4`、`version_code=14`。在 Actions 里打开 `build-app` → Run workflow，保持默认值并运行即可
+- **App 修复版（v2.2.5）**：`build-app` 的手动运行参数已经默认填好 `tag=v2.2.0`、
+  `app_version=2.2.5`、`version_code=15`。在 Actions 里打开 `build-app` → Run workflow，保持默认值并运行即可
   （不需要先手动上传 APK，也不需要勾选 `force`）。工作流会从上游 `v2.2.0` 源码构建，
-  将 APK 的 `versionName` 改为 `2.2.4`、`versionCode` 设为 14，并发布为 `v2.2.4`
-  （资产 `ST-Ctrl-v2.2.4-arm64.apk`）。v2.2.4 修复了原生「插件」页对没有 Release 的 GitLab 仓库一直提示「未找到发布版本」的问题。
+  将 APK 的 `versionName` 改为 `2.2.5`、`versionCode` 设为 15，并发布为 `v2.2.5`
+  （资产 `ST-Ctrl-v2.2.5-arm64.apk`）。v2.2.4 修复了原生「插件」页对没有 Release 的 GitLab 仓库
+  一直提示「未找到发布版本」的问题；v2.2.5 在此基础上保留该修复，并让 App 保留内置酒馆页面：
+  同端口核心服务重启不再刷新页面，控制台的数据变更只在下次进入酒馆时刷新，不再于后台重载。
   不填 `app_version` 时保持原来的行为：版本号和上游一致。
   这个发布仍使用已配置的签名密钥，手机上的旧 App 可以直接覆盖升级，也会被「检查 App 更新」发现。
 - **核心补丁版**：如果要修复已发布的核心，让 App 把补丁识别为新版本，可填四段版本号并另填
@@ -64,7 +66,7 @@ scripts/
 - **自动**：
   - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
   - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。
-    目前上游最新仍是 `v2.2.0`，所以第一次自动运行会改为构建并发布修复版 `v2.2.1`；
+    目前上游最新仍是 `v2.2.0`，所以第一次自动运行会改为构建并发布修复版 `v2.2.5`；
     发布成功后再次运行会跳过，直到上游发布更高版本再按上游版本号构建。
   - 推送到 `main` 且修改了 `build-app.yml` 或 `patch_app_source.py` 时也会自动运行 `build-app`，
     因此把本次修复提交到 GitHub 后不需要手动上传任何东西。
