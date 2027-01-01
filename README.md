@@ -59,6 +59,8 @@ scripts/
   内嵌网页刷新核心会话后，前端会自动重新获取 CSRF token 并重试被拒绝的请求。
   `build_core.py` 打包时会把核心包 `package.json` 的 `version` 写成目标版本号，App 安装后显示的
   已装版本才与 release 一致；1.20.2.1 的包内仍是上游 `1.20.2`，请用 1.20.2.2 及之后的补丁包。
+  1.20.2.3 优化了手机端卡顿：Android WebView 下流式输出的重绘频率上限降为 15 FPS（用户设置更低时仍按用户设置），
+  移动端聊天区对屏幕外的消息跳过布局与绘制、去掉发送区/顶栏的背景模糊；桌面端行为不变。
 - **自动**：
   - `build-core` 每天 04:00 UTC 检查 SillyTavern 有没有新版本，有就构建并发布 `st-<版本>`。
   - `build-app` 每天 05:00 UTC 检查上游 ST-Ctrl 有没有新 APK release，有就按该 tag 重编、签名、发布同 tag 的 `-arm64.apk`。
