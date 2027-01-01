@@ -608,6 +608,24 @@ def prune_tree(src_dir):
     log("裁剪: %s" % (", ".join(removed) if removed else "无"))
 
 
+def stamp_core_version(src_dir, version):
+    # App 的「检查核心更新」优先读取核心目录 package.json 的 version；补丁构建
+    # 若不同步写入目标版本号，安装后仍会显示上游版本并反复提示有更新。
+    pkg_path = Path(src_dir) / "package.json"
+    try:
+        with open(pkg_path, "r", encoding="utf-8") as source:
+            pkg = json.load(source)
+    except (OSError, ValueError) as exc:
+        raise BuildError("读取核心 package.json 失败: %s" % exc)
+    if not isinstance(pkg, dict):
+        raise BuildError("核心 package.json 格式异常")
+    pkg["version"] = version
+    with open(pkg_path, "w", encoding="utf-8", newline="\n") as target:
+        json.dump(pkg, target, ensure_ascii=False, indent=2)
+        target.write("\n")
+    log("写入核心版本号: package.json version=%s" % version)
+
+
 def write_core_zip(src_dir, out_zip):
     out_zip = Path(out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -652,7 +670,7 @@ def write_core_zip(src_dir, out_zip):
     return entries
 
 
-def validate_core_zip(zip_path):
+def validate_core_zip(zip_path, expected_version=None):
     with zipfile.ZipFile(zip_path) as archive:
         names = archive.namelist()
         nameset = set(names)
@@ -678,6 +696,15 @@ def validate_core_zip(zip_path):
             raise BuildError("src/server-main.js 里没有 stctrl-memory 标记，补丁可能未生效")
         if "core-patches.json" in nameset:
             raise BuildError("核心 zip 不应包含 core-patches.json")
+        if expected_version:
+            try:
+                pkg = json.loads(archive.read("package.json").decode("utf-8"))
+            except (KeyError, ValueError) as exc:
+                raise BuildError("核心 zip 的 package.json 无法读取: %s" % exc)
+            if pkg.get("version") != expected_version:
+                raise BuildError(
+                    "核心 zip 的 package.json 版本是 %r，应为 %r"
+                    % (pkg.get("version"), expected_version))
     log("校验通过: server.js / server-wrapper.cjs / node_modules=%d / stctrl-memory" % nm_count)
 
 
@@ -839,10 +866,11 @@ def main(argv=None):
         apply_patches_to_tree(src_dir, patches)
         check_node_syntax(src_dir, {patch["path"] for patch in patches})
         prune_tree(src_dir)
+        stamp_core_version(src_dir, version)
 
         out_zip = out_dir / ("tavern-core-%s.zip" % version)
         write_core_zip(src_dir, out_zip)
-        validate_core_zip(out_zip)
+        validate_core_zip(out_zip, version)
 
         if args.dry_run:
             log("--dry-run: 跳过发布，产物: %s" % out_zip)
